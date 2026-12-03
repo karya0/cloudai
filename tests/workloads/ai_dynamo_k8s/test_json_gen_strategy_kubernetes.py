@@ -24,6 +24,7 @@ import yaml
 
 from cloudai.core import TestRun
 from cloudai.systems.kubernetes import KubernetesSystem
+from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.workloads.ai_dynamo_k8s import (
     AIDynamoK8sCmdArgs,
     AIDynamoK8sJsonGenStrategy,
@@ -69,6 +70,31 @@ def main_container(component: dict) -> dict:
     return next(c for c in component["podTemplate"]["spec"]["containers"] if c["name"] == "main")
 
 
+def strip_run_id(deployment: dict) -> str:
+    """Remove the per-run label everywhere it must be stamped and return its value."""
+    run_id = deployment["metadata"]["labels"].pop(RUN_ID_LABEL)
+    if not deployment["metadata"]["labels"]:
+        del deployment["metadata"]["labels"]
+    for comp in deployment["spec"]["components"]:
+        assert comp["podTemplate"]["metadata"]["labels"].pop(RUN_ID_LABEL) == run_id
+        if not comp["podTemplate"]["metadata"]["labels"]:
+            del comp["podTemplate"]["metadata"]["labels"]
+        if not comp["podTemplate"]["metadata"]:
+            del comp["podTemplate"]["metadata"]
+    return run_id
+
+
+def test_run_id_label_on_dgd_and_every_pod_template(k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+    gen = json_gen_for(k8s_system, base_tr, make_tdef())
+    first, second = gen.gen_json(), gen.gen_json()
+    run_id = first["metadata"]["labels"][RUN_ID_LABEL]
+    assert len(run_id) == 32 and int(run_id, 16) >= 0
+    assert first["spec"]["components"]
+    for comp in first["spec"]["components"]:
+        assert comp["podTemplate"]["metadata"]["labels"][RUN_ID_LABEL] == run_id
+    assert second["metadata"]["labels"][RUN_ID_LABEL] != run_id
+
+
 def test_golden_only_overrides_change(k8s_system: KubernetesSystem, base_tr: TestRun, template: dict) -> None:
     tdef = make_tdef(replicas={"decode": 3, "prefill": 1}, router_mode="round-robin", extra_env={"FOO": "bar"})
     deployment = json_gen_for(k8s_system, base_tr, tdef).gen_json()
@@ -86,6 +112,7 @@ def test_golden_only_overrides_change(k8s_system: KubernetesSystem, base_tr: Tes
     comps["decode"]["replicas"] = 3
     comps["prefill"]["replicas"] = 1
 
+    strip_run_id(deployment)
     assert deployment == expected
     assert deployment["apiVersion"] == "nvidia.com/v1beta1"
     assert template == yaml.safe_load(TEMPLATE.read_text()), "template must not be mutated"
@@ -98,7 +125,9 @@ def test_identity_when_overrides_match_template(k8s_system: KubernetesSystem, ba
         model="Qwen/Qwen3-0.6B",
         router_mode="kv",
     )
-    assert json_gen_for(k8s_system, base_tr, tdef).gen_json() == template
+    deployment = json_gen_for(k8s_system, base_tr, tdef).gen_json()
+    strip_run_id(deployment)
+    assert deployment == template
 
 
 def test_frontend_gets_router_mode(k8s_system: KubernetesSystem, base_tr: TestRun) -> None:

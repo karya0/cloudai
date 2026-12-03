@@ -16,11 +16,13 @@
 
 
 import copy
+import uuid
 from typing import Any, Dict, cast
 
 import yaml
 
 from cloudai.core import JsonGenStrategy
+from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 
 from .ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
@@ -47,6 +49,8 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
         args = tdef.cmd_args
         deployment = copy.deepcopy(template)
         deployment.setdefault("metadata", {})["name"] = args.dgd_name
+        run_id = uuid.uuid4().hex
+        deployment["metadata"].setdefault("labels", {})[RUN_ID_LABEL] = run_id
 
         components = deployment.get("spec", {}).get("components", [])
         names = {c.get("name") for c in components}
@@ -58,6 +62,7 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
         frontends = 0
         for component in components:
             main = self._main_container(component)
+            component["podTemplate"].setdefault("metadata", {}).setdefault("labels", {})[RUN_ID_LABEL] = run_id
             main["image"] = args.image
             model_replaced = self._replace_model(main, args.model) or model_replaced
             if component.get("name") in args.replicas:

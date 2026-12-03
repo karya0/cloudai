@@ -18,8 +18,8 @@
 import json
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -28,14 +28,15 @@ from kubernetes import client
 from cloudai.core import TestRun, TestScenario
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
-from cloudai.systems.kubernetes.kubernetes_job import KubernetesJob
+from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import DGD_NAME_LABEL
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 
 TEMPLATE = Path("conf/experimental/ai_dynamo_k8s/dgd/vllm_disagg_router.yaml")
 UID = "0f1e2d3c-0000-1111-2222-333344445555"
 CREATED_AT = "2026-12-01T10:00:00Z"
-CREATED_DT = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+RUN_ID = "0123456789abcdef0123456789abcdef"
+SELECTOR = f"{DGD_NAME_LABEL}=my-graph,{RUN_ID_LABEL}={RUN_ID}"
 
 
 @pytest.fixture
@@ -61,7 +62,7 @@ def owned_job(owned_tr: TestRun) -> KubernetesJob:
         kind="dynamographdeployment",
         api_version="nvidia.com/v1beta1",
         uid=UID,
-        created_at=CREATED_AT,
+        run_id=RUN_ID,
     )
 
 
@@ -80,7 +81,12 @@ def created_response(name: str = "my-graph") -> dict:
 
 
 def dgd_spec(name: str = "my-graph", api_version: str = "nvidia.com/v1beta1") -> dict:
-    return {"apiVersion": api_version, "kind": "DynamoGraphDeployment", "metadata": {"name": name}, "spec": {}}
+    return {
+        "apiVersion": api_version,
+        "kind": "DynamoGraphDeployment",
+        "metadata": {"name": name, "labels": {RUN_ID_LABEL: RUN_ID}},
+        "spec": {},
+    }
 
 
 class TestCreateOwnedDgd:
@@ -106,6 +112,7 @@ class TestCreateOwnedDgd:
         with (
             patch("subprocess.run") as mock_run,
             patch.object(api, "create_namespaced_custom_object", side_effect=client.ApiException(status=status)),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
         ):
             expected = RuntimeError if status == 409 else client.ApiException
@@ -126,6 +133,63 @@ class TestCreateOwnedDgd:
             k8s_system.create_owned_dgd(dgd_spec(), timeout=0)
 
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+
+    @pytest.mark.parametrize("exc", [client.ApiException(status=502), TimeoutError("lost"), OSError("reset")])
+    def test_lost_create_response_with_our_run_id_deletes_by_uid(
+        self, k8s_system: KubernetesSystem, exc: Exception
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        persisted: list[dict] = []
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=exc),
+            patch.object(api, "get_namespaced_custom_object", return_value=existing),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(type(exc)),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=persisted.append)
+        assert persisted == [existing]
+        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+
+    def test_lost_create_response_with_other_run_id_deletes_nothing(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"]["labels"] = {RUN_ID_LABEL: "someone-else"}
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", return_value=existing),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock())
+        mock_delete.assert_not_called()
+
+    def test_lost_create_response_with_absent_dgd_deletes_nothing(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        mock_delete.assert_not_called()
+
+    def test_lost_create_response_get_failure_logs_and_reraises_original(
+        self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=OSError("down")),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        mock_delete.assert_not_called()
+        assert RUN_ID in caplog.text
+        assert "my-graph" in caplog.text
 
 
 def test_legacy_create_still_deletes_first_and_uses_v1alpha1(k8s_system: KubernetesSystem) -> None:
@@ -200,6 +264,17 @@ class TestDeleteOwnedDgd:
         mock_owned.assert_not_called()
         mock_by_name.assert_called_once_with("ns", "dynamographdeployment")
 
+    def test_kill_legacy_log_error_matches_upstream(
+        self, k8s_system: KubernetesSystem, legacy_job: KubernetesJob
+    ) -> None:
+        with (
+            patch.object(KubernetesSystem, "store_logs_for_job", side_effect=OSError("disk")),
+            patch.object(KubernetesSystem, "delete_job") as mock_by_name,
+            pytest.raises(OSError),
+        ):
+            k8s_system.kill(legacy_job)
+        mock_by_name.assert_not_called()
+
 
 class TestGraphScopedPods:
     def test_role_lookup_scoped(self, k8s_system: KubernetesSystem) -> None:
@@ -207,8 +282,8 @@ class TestGraphScopedPods:
         pod.metadata.labels = {"nvidia.com/dynamo-component-type": "frontend"}
         pod.metadata.name = "my-graph-frontend-abc"
         with patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=Mock(items=[pod])) as mock_list:
-            assert k8s_system._get_dynamo_pod_by_role("frontend", graph_name="my-graph") == "my-graph-frontend-abc"
-        mock_list.assert_called_once_with(namespace="test-namespace", label_selector=f"{DGD_NAME_LABEL}=my-graph")
+            assert k8s_system._get_dynamo_pod_by_role("frontend", selector=SELECTOR) == "my-graph-frontend-abc"
+        mock_list.assert_called_once_with(namespace="test-namespace", label_selector=SELECTOR)
 
     def test_role_lookup_legacy_unscoped(self, k8s_system: KubernetesSystem) -> None:
         pod = Mock()
@@ -229,7 +304,7 @@ class TestGraphScopedPods:
             "-n",
             "test-namespace",
             "-l",
-            f"{DGD_NAME_LABEL}=my-graph",
+            SELECTOR,
         ]
 
     def test_readiness_legacy_unscoped(self, k8s_system: KubernetesSystem, legacy_job: KubernetesJob) -> None:
@@ -257,7 +332,7 @@ class TestGraphScopedPods:
             patch("subprocess.run", return_value=Mock(stdout="", stderr="", returncode=0)) as mock_run,
         ):
             k8s_system._run_genai_perf(owned_job)
-        mock_role.assert_called_once_with(role="frontend", graph_name="my-graph", created_after=CREATED_DT)
+        mock_role.assert_called_once_with(role="frontend", selector=SELECTOR)
         wrapper = mock_run.call_args_list[-1].args[0]
         assert wrapper[wrapper.index("--model") + 1] == "Org/Model"
         assert wrapper[wrapper.index("--port") + 1] == "8000"
@@ -321,7 +396,7 @@ class TestRunner:
         assert job.uid == UID
         assert job.name == "my-graph"
         assert job.api_version == "nvidia.com/v1beta1"
-        assert job.created_at == CREATED_AT
+        assert job.run_id == mock_create.call_args.args[0]["metadata"]["labels"][RUN_ID_LABEL]
         assert json.loads((owned_tr.output_path / "created-dgd.json").read_text()) == created_response()
 
     def test_completion_deletes_by_uid(self, runner: KubernetesRunner, owned_job: KubernetesJob) -> None:
@@ -438,7 +513,7 @@ class TestPostCreateFailure:
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
     def test_runner_persists_created_dgd(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
-        api = runner.system.custom_objects_api
+        api = cast(KubernetesSystem, runner.system).custom_objects_api
         with (
             patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
             patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)),
@@ -450,27 +525,46 @@ class TestPostCreateFailure:
         mock_delete.assert_called_once()
 
 
-class TestPodFreshness:
-    def _pod(self, created: datetime, name: str) -> Mock:
-        pod = Mock()
-        pod.metadata.labels = {"nvidia.com/dynamo-component-type": "frontend"}
-        pod.metadata.name = name
-        pod.metadata.creation_timestamp = created
-        return pod
+class TestRunIdSelection:
+    def test_pod_without_run_id_is_never_selected(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        """The API server filters by the run-id selector; the lookup must pass it on every owned call."""
+        old = Mock()
+        old.metadata.labels = {"nvidia.com/dynamo-component-type": "frontend"}
+        old.metadata.name = "old"
 
-    def test_older_same_named_pod_is_skipped(self, k8s_system: KubernetesSystem) -> None:
-        old = self._pod(CREATED_DT - timedelta(minutes=5), "old")
-        new = self._pod(CREATED_DT + timedelta(seconds=3), "new")
-        with patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=Mock(items=[old, new])):
-            assert k8s_system._get_dynamo_pod_by_role("frontend", "my-graph", created_after=CREATED_DT) == "new"
+        def fake_list(namespace: str, label_selector: str | None = None) -> Mock:
+            matching = [old] if label_selector is None else []
+            return Mock(items=matching)
 
-    def test_only_older_pod_keeps_waiting(self, k8s_system: KubernetesSystem) -> None:
-        old = self._pod(CREATED_DT - timedelta(minutes=5), "old")
         with (
-            patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=Mock(items=[old])),
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", side_effect=fake_list),
             pytest.raises(RuntimeError, match="No pod found"),
         ):
-            k8s_system._get_dynamo_pod_by_role("frontend", "my-graph", created_after=CREATED_DT)
+            k8s_system._get_dynamo_pod_by_role("frontend", selector=k8s_system._owned_pod_selector(owned_job))
+
+    def test_owned_selector_carries_name_and_run_id(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        assert k8s_system._owned_pod_selector(owned_job) == SELECTOR
+
+    def test_owned_job_without_run_id_refuses(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        owned_job.run_id = None
+        with pytest.raises(RuntimeError, match="run-id"):
+            k8s_system._owned_pod_selector(owned_job)
+
+    def test_legacy_selector_is_none(self, k8s_system: KubernetesSystem, legacy_job: KubernetesJob) -> None:
+        assert k8s_system._owned_pod_selector(legacy_job) is None
+
+    def test_log_collection_uses_selector(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        deployment = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        with (
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+            patch.object(KubernetesSystem, "_run_genai_perf"),
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", side_effect=RuntimeError("x")) as mock_role,
+            patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
+        ):
+            k8s_system._is_dynamo_graph_deployment_running(owned_job)
+        assert all(c.kwargs["selector"] == SELECTOR for c in mock_role.call_args_list)
 
 
 class TestOwnedReadiness:
@@ -509,7 +603,7 @@ class TestKillAlwaysDeletes:
 
 class TestSubmitGuards:
     def test_requires_kube_context(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
-        runner.system.kube_context = None
+        cast(KubernetesSystem, runner.system).kube_context = None
         with (
             patch.object(KubernetesSystem, "create_owned_dgd") as mock_create,
             pytest.raises(RuntimeError, match="kube_context"),

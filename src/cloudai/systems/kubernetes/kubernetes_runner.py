@@ -22,7 +22,7 @@ from typing import cast
 from cloudai.core import BaseJob, BaseRunner, TestRun
 from cloudai.util import parse_time_limit
 
-from .kubernetes_job import KubernetesJob
+from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 from .kubernetes_system import KubernetesSystem
 
 CREATED_DGD_FILE_NAME = "created-dgd.json"
@@ -80,7 +80,7 @@ class KubernetesRunner(BaseRunner):
             kind=job_kind,
             api_version=api_version,
             uid=meta["uid"],
-            created_at=str(meta.get("creationTimestamp") or "") or None,
+            run_id=job_spec["metadata"]["labels"][RUN_ID_LABEL],
         )
         if tr.time_limit:
             self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()

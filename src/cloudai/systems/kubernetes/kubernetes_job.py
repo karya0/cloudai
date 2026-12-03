@@ -19,6 +19,8 @@ from dataclasses import dataclass
 
 from cloudai.core import BaseJob
 
+RUN_ID_LABEL = "cloudai.nvidia.com/run-id"
+
 
 @dataclass
 class KubernetesJob(BaseJob):
@@ -28,4 +30,4 @@ class KubernetesJob(BaseJob):
     name: str
     api_version: str = ""
     uid: str | None = None
-    created_at: str | None = None  # metadata.creationTimestamp of an owned DGD
+    run_id: str | None = None  # per-run label value stamped on an owned DGD and its pods

@@ -21,7 +21,6 @@ import logging
 import subprocess
 import time
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
@@ -31,7 +30,7 @@ if TYPE_CHECKING:
 from cloudai.core import BaseJob, System
 from cloudai.util.lazy_imports import lazy
 
-from .kubernetes_job import KubernetesJob
+from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 
 DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
 
@@ -303,15 +302,15 @@ class KubernetesSystem(System):
                 )
                 raise
 
-    def _get_pods_cmd(self, graph_name: str | None) -> list[str]:
+    def _get_pods_cmd(self, selector: str | None) -> list[str]:
         cmd = self.kubectl_cmd("get", "pods", "-n", self.default_namespace)
-        if graph_name is not None:
-            cmd.extend(["-l", f"{DGD_NAME_LABEL}={graph_name}"])
+        if selector is not None:
+            cmd.extend(["-l", selector])
         return cmd
 
     def are_vllm_pods_ready(self, job: KubernetesJob) -> bool:
-        graph_name = self._owned_dgd_name(job)
-        cmd = self._get_pods_cmd(graph_name)
+        selector = self._owned_pod_selector(job)
+        cmd = self._get_pods_cmd(selector)
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -330,7 +329,7 @@ class KubernetesSystem(System):
                 continue
 
             pod_name = columns[0]
-            if graph_name is None and job.name not in pod_name:
+            if selector is None and job.name not in pod_name:
                 continue
 
             vllm_pods_found = True
@@ -359,33 +358,21 @@ class KubernetesSystem(System):
 
         return all_ready
 
-    @staticmethod
-    def _parse_timestamp(value: Any) -> datetime | None:
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, str) and value:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return None
-
-    def _owned_created_after(self, job: KubernetesJob) -> datetime | None:
-        """Return the owned DGD creation time, so pods of an older same-named graph are ignored."""
-        return self._parse_timestamp(job.created_at) if self._owned_dgd_name(job) is not None else None
-
-    def _get_dynamo_pod_by_role(
-        self, role: str, graph_name: str | None = None, created_after: datetime | None = None
-    ) -> str:
+    def _owned_pod_selector(self, job: KubernetesJob) -> str | None:
+        """Return the pod selector of an owned graph's current run (name plus run-id), else None."""
+        graph_name = self._owned_dgd_name(job)
         if graph_name is None:
+            return None
+        if not job.run_id:
+            raise RuntimeError(f"DynamoGraphDeployment '{graph_name}' job has no run-id; cannot select its pods.")
+        return f"{DGD_NAME_LABEL}={graph_name},{RUN_ID_LABEL}={job.run_id}"
+
+    def _get_dynamo_pod_by_role(self, role: str, selector: str | None = None) -> str:
+        if selector is None:
             pods = self.core_v1.list_namespaced_pod(namespace=self.default_namespace)
         else:
-            pods = self.core_v1.list_namespaced_pod(
-                namespace=self.default_namespace, label_selector=f"{DGD_NAME_LABEL}={graph_name}"
-            )
+            pods = self.core_v1.list_namespaced_pod(namespace=self.default_namespace, label_selector=selector)
         for pod in pods.items:
-            if created_after is not None:
-                created = self._parse_timestamp(pod.metadata.creation_timestamp)
-                if created is None or created < created_after:
-                    logging.debug(f"Skipping pod {pod.metadata.name} created before the owned graph")
-                    continue
             labels = pod.metadata.labels
             logging.debug(f"Found pod: {pod.metadata.name} with labels: {labels}")
             if labels and str(labels.get("nvidia.com/dynamo-component", "")).lower() == role.lower():  # v0.6.x
@@ -409,9 +396,7 @@ class KubernetesSystem(System):
             )
 
         genai_perf_results_path = "/tmp/cloudai/genai-perf"
-        frontend_pod = self._get_dynamo_pod_by_role(
-            role="frontend", graph_name=self._owned_dgd_name(job), created_after=self._owned_created_after(job)
-        )
+        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", selector=self._owned_pod_selector(job))
 
         wrapper_script_path = tdef.cmd_args.genai_perf.script.installed_path
 
@@ -557,13 +542,10 @@ class KubernetesSystem(System):
             self._run_genai_perf(job)
             self._genai_perf_completed = True
 
-            graph_name = self._owned_dgd_name(job)
-            created_after = self._owned_created_after(job)
+            selector = self._owned_pod_selector(job)
             for pod_role in {"decode", "prefill", "frontend"}:
                 try:
-                    pod_name = self._get_dynamo_pod_by_role(
-                        pod_role, graph_name=graph_name, created_after=created_after
-                    )
+                    pod_name = self._get_dynamo_pod_by_role(pod_role, selector=selector)
                     logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
                     logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
                     with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
@@ -585,13 +567,14 @@ class KubernetesSystem(System):
             job (BaseJob): The job to be terminated.
         """
         k_job: KubernetesJob = cast(KubernetesJob, job)
+        if self._owned_dgd_name(k_job) is None:
+            self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
+            self.delete_job(k_job.name, k_job.kind)
+            return
         try:
             self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
         finally:
-            if self._owned_dgd_name(k_job) is not None:
-                self.delete_owned_dgd(k_job)
-            else:
-                self.delete_job(k_job.name, k_job.kind)
+            self.delete_owned_dgd(k_job)
 
     def delete_owned_dgd(self, job: KubernetesJob) -> None:
         """Delete an ai_dynamo_k8s DGD by UID precondition; never by name alone. 404 counts as deleted."""
@@ -736,6 +719,7 @@ class KubernetesSystem(System):
             dict[str, Any]: The create response, including metadata.uid.
         """
         name = job_spec["metadata"]["name"]
+        run_id = job_spec["metadata"]["labels"][RUN_ID_LABEL]
         version = self._dgd_version(job_spec.get("apiVersion", ""))
         try:
             created = self.custom_objects_api.create_namespaced_custom_object(
@@ -751,6 +735,10 @@ class KubernetesSystem(System):
                     f"DynamoGraphDeployment '{name}' already exists in namespace '{self.default_namespace}'; "
                     "refusing to replace it."
                 ) from e
+            self._reap_lost_create(name, version, run_id, on_created)
+            raise
+        except Exception:
+            self._reap_lost_create(name, version, run_id, on_created)
             raise
         created = cast(dict, created)
         logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata'].get('uid')}")
@@ -770,6 +758,50 @@ class KubernetesSystem(System):
             except Exception:
                 logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
             raise
+
+    def _reap_lost_create(
+        self, name: str, version: str, run_id: str, on_created: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """After a failed create call, delete the DGD by UID if it was committed by this run (matching run-id)."""
+        try:
+            existing = cast(
+                dict,
+                self.custom_objects_api.get_namespaced_custom_object(
+                    group="nvidia.com",
+                    version=version,
+                    namespace=self.default_namespace,
+                    plural="dynamographdeployments",
+                    name=name,
+                ),
+            )
+        except lazy.k8s.client.ApiException as e:
+            if e.status == 404:
+                return
+            logging.exception(
+                f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
+                f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
+            )
+            return
+        except Exception:
+            logging.exception(
+                f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
+                f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
+            )
+            return
+
+        meta = existing.get("metadata", {})
+        if (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id or not meta.get("uid"):
+            return
+        try:
+            if on_created is not None:
+                on_created(existing)
+        finally:
+            try:
+                self._delete_dgd_by_uid(name, version, meta["uid"])
+            except Exception:
+                logging.exception(
+                    f"Failed to delete DynamoGraphDeployment '{name}' (uid={meta['uid']}) after a lost create response"
+                )
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:
         api_version = job_spec.get("apiVersion", "")
