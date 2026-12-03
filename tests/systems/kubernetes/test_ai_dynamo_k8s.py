@@ -171,10 +171,67 @@ class TestCreateOwnedDgd:
             patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
             patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.sleep"),
             pytest.raises(TimeoutError),
         ):
             k8s_system.create_owned_dgd(dgd_spec())
         mock_delete.assert_not_called()
+
+    def test_lost_create_response_appearing_on_third_get_is_adopted_and_deleted(
+        self, k8s_system: KubernetesSystem
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        missing = client.ApiException(status=404)
+        persisted: list[dict] = []
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=[missing, missing, existing]) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.sleep") as mock_sleep,
+            pytest.raises(TimeoutError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=persisted.append)
+        assert mock_get.call_count == 3
+        assert mock_sleep.call_count == 2
+        assert persisted == [existing]
+        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+
+    def test_lost_create_response_never_seen_warns_and_deletes_nothing(
+        self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.sleep"),
+            pytest.raises(TimeoutError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        assert mock_get.call_count > 1
+        mock_delete.assert_not_called()
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings
+        text = warnings[-1].getMessage()
+        assert "my-graph" in text and "test-namespace" in text and RUN_ID in text
+        assert f"get dgd -n test-namespace -l {RUN_ID_LABEL}={RUN_ID}" in text
+
+    def test_lost_create_on_created_failure_still_deletes_and_reraises_original(
+        self, k8s_system: KubernetesSystem
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", return_value=existing),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError, match="lost"),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock(side_effect=OSError("disk")))
+        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
     def test_lost_create_response_get_failure_logs_and_reraises_original(
         self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture

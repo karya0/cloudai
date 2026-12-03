@@ -178,3 +178,27 @@ def test_was_run_successful(base_tr: TestRun) -> None:
     assert not tdef.was_run_successful(base_tr).is_successful
     (base_tr.output_path / tdef.cmd_args.genai_perf.report_name).touch()
     assert tdef.was_run_successful(base_tr).is_successful
+
+
+def test_null_labels_in_template_metadata_are_treated_as_empty(
+    k8s_system: KubernetesSystem, base_tr: TestRun, template: dict
+) -> None:
+    template["metadata"]["labels"] = None
+    for comp in template["spec"]["components"]:
+        comp["podTemplate"].setdefault("metadata", {})["labels"] = None
+    gen = json_gen_for(k8s_system, base_tr, make_tdef())
+    out = gen.apply_overrides(template, gen.test_run.test)
+    run_id = out["metadata"]["labels"][RUN_ID_LABEL]
+    for comp in out["spec"]["components"]:
+        assert comp["podTemplate"]["metadata"]["labels"] == {RUN_ID_LABEL: run_id}
+
+
+def test_null_pod_template_metadata_is_treated_as_empty(
+    k8s_system: KubernetesSystem, base_tr: TestRun, template: dict
+) -> None:
+    for comp in template["spec"]["components"]:
+        comp["podTemplate"]["metadata"] = None
+    gen = json_gen_for(k8s_system, base_tr, make_tdef())
+    out = gen.apply_overrides(template, gen.test_run.test)
+    for comp in out["spec"]["components"]:
+        assert RUN_ID_LABEL in comp["podTemplate"]["metadata"]["labels"]

@@ -33,6 +33,8 @@ from cloudai.util.lazy_imports import lazy
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 
 DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
+LOST_CREATE_POLL_WINDOW = 60
+LOST_CREATE_POLL_INTERVAL = 3
 
 
 class KubernetesSystem(System):
@@ -762,30 +764,27 @@ class KubernetesSystem(System):
     def _reap_lost_create(
         self, name: str, version: str, run_id: str, on_created: Callable[[dict[str, Any]], None] | None
     ) -> None:
-        """After a failed create call, delete the DGD by UID if it was committed by this run (matching run-id)."""
+        """
+        After a failed create call, delete the DGD by UID if it was committed by this run (matching run-id).
+
+        A timed-out POST may still commit after the first 404, so the GET is polled for a bounded window.
+        """
+        unknown = (
+            f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
+            f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
+        )
         try:
-            existing = cast(
-                dict,
-                self.custom_objects_api.get_namespaced_custom_object(
-                    group="nvidia.com",
-                    version=version,
-                    namespace=self.default_namespace,
-                    plural="dynamographdeployments",
-                    name=name,
-                ),
-            )
-        except lazy.k8s.client.ApiException as e:
-            if e.status == 404:
-                return
-            logging.exception(
-                f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
-                f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
-            )
-            return
+            existing = self._poll_for_dgd(name, version)
         except Exception:
-            logging.exception(
-                f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
-                f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
+            logging.exception(unknown)
+            return
+
+        if existing is None:
+            logging.warning(
+                f"Create of DynamoGraphDeployment '{name}' in namespace '{self.default_namespace}' failed and no "
+                f"such DGD appeared within {LOST_CREATE_POLL_WINDOW}s; a late commit is still possible "
+                f"({RUN_ID_LABEL}={run_id}). Check: kubectl get dgd -n {self.default_namespace} "
+                f"-l {RUN_ID_LABEL}={run_id}"
             )
             return
 
@@ -795,13 +794,36 @@ class KubernetesSystem(System):
         try:
             if on_created is not None:
                 on_created(existing)
-        finally:
+        except Exception:
+            logging.exception(f"on_created failed for DynamoGraphDeployment '{name}' (uid={meta['uid']})")
+        try:
+            self._delete_dgd_by_uid(name, version, meta["uid"])
+        except Exception:
+            logging.exception(
+                f"Failed to delete DynamoGraphDeployment '{name}' (uid={meta['uid']}) after a lost create response"
+            )
+
+    def _poll_for_dgd(self, name: str, version: str) -> dict | None:
+        """GET the DGD, retrying 404 for LOST_CREATE_POLL_WINDOW seconds; other errors propagate."""
+        attempts = max(1, LOST_CREATE_POLL_WINDOW // max(1, LOST_CREATE_POLL_INTERVAL)) + 1
+        for attempt in range(attempts):
             try:
-                self._delete_dgd_by_uid(name, version, meta["uid"])
-            except Exception:
-                logging.exception(
-                    f"Failed to delete DynamoGraphDeployment '{name}' (uid={meta['uid']}) after a lost create response"
+                return cast(
+                    dict,
+                    self.custom_objects_api.get_namespaced_custom_object(
+                        group="nvidia.com",
+                        version=version,
+                        namespace=self.default_namespace,
+                        plural="dynamographdeployments",
+                        name=name,
+                    ),
                 )
+            except lazy.k8s.client.ApiException as e:
+                if e.status != 404:
+                    raise
+            if attempt < attempts - 1:
+                time.sleep(LOST_CREATE_POLL_INTERVAL)
+        return None
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:
         api_version = job_spec.get("apiVersion", "")

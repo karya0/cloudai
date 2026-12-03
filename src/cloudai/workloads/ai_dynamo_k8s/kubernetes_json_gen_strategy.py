@@ -50,7 +50,7 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
         deployment = copy.deepcopy(template)
         deployment.setdefault("metadata", {})["name"] = args.dgd_name
         run_id = uuid.uuid4().hex
-        deployment["metadata"].setdefault("labels", {})[RUN_ID_LABEL] = run_id
+        deployment["metadata"]["labels"] = {**(deployment["metadata"].get("labels") or {}), RUN_ID_LABEL: run_id}
 
         components = deployment.get("spec", {}).get("components", [])
         names = {c.get("name") for c in components}
@@ -62,7 +62,9 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
         frontends = 0
         for component in components:
             main = self._main_container(component)
-            component["podTemplate"].setdefault("metadata", {}).setdefault("labels", {})[RUN_ID_LABEL] = run_id
+            pod_meta = component["podTemplate"].get("metadata") or {}
+            component["podTemplate"]["metadata"] = pod_meta
+            pod_meta["labels"] = {**(pod_meta.get("labels") or {}), RUN_ID_LABEL: run_id}
             main["image"] = args.image
             model_replaced = self._replace_model(main, args.model) or model_replaced
             if component.get("name") in args.replicas:
