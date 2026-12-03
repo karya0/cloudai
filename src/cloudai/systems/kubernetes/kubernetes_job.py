@@ -28,3 +28,4 @@ class KubernetesJob(BaseJob):
     name: str
     api_version: str = ""
     uid: str | None = None
+    created_at: str | None = None  # metadata.creationTimestamp of an owned DGD

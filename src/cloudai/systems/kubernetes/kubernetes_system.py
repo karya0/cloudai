@@ -20,6 +20,8 @@ import json
 import logging
 import subprocess
 import time
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
@@ -357,7 +359,21 @@ class KubernetesSystem(System):
 
         return all_ready
 
-    def _get_dynamo_pod_by_role(self, role: str, graph_name: str | None = None) -> str:
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime | None:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str) and value:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return None
+
+    def _owned_created_after(self, job: KubernetesJob) -> datetime | None:
+        """Return the owned DGD creation time, so pods of an older same-named graph are ignored."""
+        return self._parse_timestamp(job.created_at) if self._owned_dgd_name(job) is not None else None
+
+    def _get_dynamo_pod_by_role(
+        self, role: str, graph_name: str | None = None, created_after: datetime | None = None
+    ) -> str:
         if graph_name is None:
             pods = self.core_v1.list_namespaced_pod(namespace=self.default_namespace)
         else:
@@ -365,6 +381,11 @@ class KubernetesSystem(System):
                 namespace=self.default_namespace, label_selector=f"{DGD_NAME_LABEL}={graph_name}"
             )
         for pod in pods.items:
+            if created_after is not None:
+                created = self._parse_timestamp(pod.metadata.creation_timestamp)
+                if created is None or created < created_after:
+                    logging.debug(f"Skipping pod {pod.metadata.name} created before the owned graph")
+                    continue
             labels = pod.metadata.labels
             logging.debug(f"Found pod: {pod.metadata.name} with labels: {labels}")
             if labels and str(labels.get("nvidia.com/dynamo-component", "")).lower() == role.lower():  # v0.6.x
@@ -388,7 +409,9 @@ class KubernetesSystem(System):
             )
 
         genai_perf_results_path = "/tmp/cloudai/genai-perf"
-        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", graph_name=self._owned_dgd_name(job))
+        frontend_pod = self._get_dynamo_pod_by_role(
+            role="frontend", graph_name=self._owned_dgd_name(job), created_after=self._owned_created_after(job)
+        )
 
         wrapper_script_path = tdef.cmd_args.genai_perf.script.installed_path
 
@@ -503,27 +526,7 @@ class KubernetesSystem(System):
 
         return True
 
-    def _is_dynamo_graph_deployment_running(self, job: KubernetesJob) -> bool:
-        if self._genai_perf_completed:
-            return False
-
-        if self.are_vllm_pods_ready(job):
-            self._run_genai_perf(job)
-            self._genai_perf_completed = True
-
-            graph_name = self._owned_dgd_name(job)
-            for pod_role in {"decode", "prefill", "frontend"}:
-                try:
-                    pod_name = self._get_dynamo_pod_by_role(pod_role, graph_name=graph_name)
-                    logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
-                    logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
-                    with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
-                        f.write(logs)
-                except Exception as e:
-                    logging.debug(f"Error fetching logs for role '{pod_role}': {e}")
-
-            return False
-
+    def _dgd_conditions(self, job: KubernetesJob) -> list:
         deployment = cast(
             dict,
             self.custom_objects_api.get_namespaced_custom_object(
@@ -535,7 +538,44 @@ class KubernetesSystem(System):
             ),
         )
         status: dict = cast(dict, deployment.get("status", {}))
-        return self._check_deployment_conditions(status.get("conditions", []))
+        return status.get("conditions", [])
+
+    def _is_dynamo_graph_deployment_running(self, job: KubernetesJob) -> bool:
+        if self._genai_perf_completed:
+            return False
+
+        conditions: list | None = None
+        if self._owned_dgd_name(job) is not None:
+            # The graph's own Ready condition must hold too: a Ready frontend alone is not a ready graph.
+            conditions = self._dgd_conditions(job)
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+            ready = ready and self.are_vllm_pods_ready(job)
+        else:
+            ready = self.are_vllm_pods_ready(job)
+
+        if ready:
+            self._run_genai_perf(job)
+            self._genai_perf_completed = True
+
+            graph_name = self._owned_dgd_name(job)
+            created_after = self._owned_created_after(job)
+            for pod_role in {"decode", "prefill", "frontend"}:
+                try:
+                    pod_name = self._get_dynamo_pod_by_role(
+                        pod_role, graph_name=graph_name, created_after=created_after
+                    )
+                    logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
+                    logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
+                    with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
+                        f.write(logs)
+                except Exception as e:
+                    logging.debug(f"Error fetching logs for role '{pod_role}': {e}")
+
+            return False
+
+        if conditions is None:
+            conditions = self._dgd_conditions(job)
+        return self._check_deployment_conditions(conditions)
 
     def kill(self, job: BaseJob) -> None:
         """
@@ -545,11 +585,13 @@ class KubernetesSystem(System):
             job (BaseJob): The job to be terminated.
         """
         k_job: KubernetesJob = cast(KubernetesJob, job)
-        self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
-        if self._owned_dgd_name(k_job) is not None:
-            self.delete_owned_dgd(k_job)
-        else:
-            self.delete_job(k_job.name, k_job.kind)
+        try:
+            self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
+        finally:
+            if self._owned_dgd_name(k_job) is not None:
+                self.delete_owned_dgd(k_job)
+            else:
+                self.delete_job(k_job.name, k_job.kind)
 
     def delete_owned_dgd(self, job: KubernetesJob) -> None:
         """Delete an ai_dynamo_k8s DGD by UID precondition; never by name alone. 404 counts as deleted."""
@@ -675,12 +717,20 @@ class KubernetesSystem(System):
 
         raise TimeoutError(f"Job '{job_name}' was not observable within {timeout} seconds.")
 
-    def create_owned_dgd(self, job_spec: Dict[Any, Any], timeout: int = 60, interval: int = 1) -> dict[str, Any]:
+    def create_owned_dgd(
+        self,
+        job_spec: Dict[Any, Any],
+        timeout: int = 60,
+        interval: int = 1,
+        on_created: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """
         Create an ai_dynamo_k8s DynamoGraphDeployment without touching any existing graph.
 
         Unlike create_job, nothing is deleted before or after a failed create: a DGD that already exists
-        (409 AlreadyExists) fails the run.
+        (409 AlreadyExists) fails the run. Once the create returns, any exception (including KeyboardInterrupt)
+        raised before this method returns deletes the new DGD by UID and re-raises; on_created runs right after the
+        create so the caller can persist the UID.
 
         Returns:
             dict[str, Any]: The create response, including metadata.uid.
@@ -705,13 +755,21 @@ class KubernetesSystem(System):
         created = cast(dict, created)
         logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata'].get('uid')}")
 
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            if self._is_dynamo_graph_deployment_observable(name, version):
-                return created
-            time.sleep(interval)
-        self._delete_dgd_by_uid(name, version, created["metadata"]["uid"])
-        raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
+        try:
+            if on_created is not None:
+                on_created(created)
+            start_time = time.time()
+            while time.time() - start_time < timeout:
+                if self._is_dynamo_graph_deployment_observable(name, version):
+                    return created
+                time.sleep(interval)
+            raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
+        except BaseException:
+            try:
+                self._delete_dgd_by_uid(name, version, created["metadata"]["uid"])
+            except Exception:
+                logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
+            raise
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:
         api_version = job_spec.get("apiVersion", "")

@@ -63,16 +63,27 @@ class KubernetesRunner(BaseRunner):
 
     def _create_owned_dgd(self, tr: TestRun, job_spec: dict, job_kind: str, api_version: str) -> KubernetesJob:
         k8s_system: KubernetesSystem = cast(KubernetesSystem, self.system)
-        created = k8s_system.create_owned_dgd(job_spec)
-        name, uid = created["metadata"]["name"], created["metadata"]["uid"]
-        job = KubernetesJob(tr, id=name, name=name, kind=job_kind, api_version=api_version, uid=uid)
+        if not k8s_system.kube_context:
+            raise RuntimeError("ai_dynamo_k8s requires 'kube_context' in the system config to pin the cluster.")
+        if tr.iterations > 1:
+            raise RuntimeError("ai_dynamo_k8s supports iterations = 1 only (the DGD delete is asynchronous).")
+
+        def persist(created: dict) -> None:
+            (tr.output_path / CREATED_DGD_FILE_NAME).write_text(json.dumps(created, indent=2, default=str))
+
+        created = k8s_system.create_owned_dgd(job_spec, on_created=persist)
+        meta = created["metadata"]
+        job = KubernetesJob(
+            tr,
+            id=meta["name"],
+            name=meta["name"],
+            kind=job_kind,
+            api_version=api_version,
+            uid=meta["uid"],
+            created_at=str(meta.get("creationTimestamp") or "") or None,
+        )
         if tr.time_limit:
             self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
-        try:
-            (tr.output_path / CREATED_DGD_FILE_NAME).write_text(json.dumps(created, indent=2, default=str))
-        except Exception:
-            k8s_system.delete_owned_dgd(job)
-            raise
         return job
 
     def monitor_jobs(self) -> int:

@@ -17,6 +17,8 @@
 
 import json
 import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -24,7 +26,7 @@ import pytest
 from kubernetes import client
 
 from cloudai.core import TestRun, TestScenario
-from cloudai.handlers import _shutdown_live_jobs, execute_experiment
+from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_job import KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import DGD_NAME_LABEL
@@ -32,6 +34,8 @@ from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestD
 
 TEMPLATE = Path("conf/experimental/ai_dynamo_k8s/dgd/vllm_disagg_router.yaml")
 UID = "0f1e2d3c-0000-1111-2222-333344445555"
+CREATED_AT = "2026-12-01T10:00:00Z"
+CREATED_DT = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -57,6 +61,7 @@ def owned_job(owned_tr: TestRun) -> KubernetesJob:
         kind="dynamographdeployment",
         api_version="nvidia.com/v1beta1",
         uid=UID,
+        created_at=CREATED_AT,
     )
 
 
@@ -69,7 +74,7 @@ def created_response(name: str = "my-graph") -> dict:
     return {
         "apiVersion": "nvidia.com/v1beta1",
         "kind": "DynamoGraphDeployment",
-        "metadata": {"name": name, "namespace": "test-namespace", "uid": UID},
+        "metadata": {"name": name, "namespace": "test-namespace", "uid": UID, "creationTimestamp": CREATED_AT},
         "spec": {"components": []},
     }
 
@@ -177,9 +182,9 @@ class TestDeleteOwnedDgd:
 
     def test_kill_uses_uid_delete(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
         with (
-            patch.object(k8s_system, "store_logs_for_job"),
-            patch.object(k8s_system, "delete_owned_dgd") as mock_owned,
-            patch.object(k8s_system, "delete_job") as mock_by_name,
+            patch.object(KubernetesSystem, "store_logs_for_job"),
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
+            patch.object(KubernetesSystem, "delete_job") as mock_by_name,
         ):
             k8s_system.kill(owned_job)
         mock_owned.assert_called_once_with(owned_job)
@@ -187,9 +192,9 @@ class TestDeleteOwnedDgd:
 
     def test_kill_legacy_deletes_by_name(self, k8s_system: KubernetesSystem, legacy_job: KubernetesJob) -> None:
         with (
-            patch.object(k8s_system, "store_logs_for_job"),
-            patch.object(k8s_system, "delete_owned_dgd") as mock_owned,
-            patch.object(k8s_system, "delete_job") as mock_by_name,
+            patch.object(KubernetesSystem, "store_logs_for_job"),
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
+            patch.object(KubernetesSystem, "delete_job") as mock_by_name,
         ):
             k8s_system.kill(legacy_job)
         mock_owned.assert_not_called()
@@ -236,7 +241,7 @@ class TestGraphScopedPods:
 
     def test_status_uses_job_api_version(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
         with (
-            patch.object(k8s_system, "are_vllm_pods_ready", return_value=False),
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=False),
             patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value={}) as mock_get,
         ):
             assert k8s_system._is_dynamo_graph_deployment_running(owned_job)
@@ -247,12 +252,12 @@ class TestGraphScopedPods:
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
     ) -> None:
         with (
-            patch.object(k8s_system, "_get_dynamo_pod_by_role", return_value="fe") as mock_role,
-            patch.object(k8s_system, "_copy_genai_perf_results"),
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe") as mock_role,
+            patch.object(KubernetesSystem, "_copy_genai_perf_results"),
             patch("subprocess.run", return_value=Mock(stdout="", stderr="", returncode=0)) as mock_run,
         ):
             k8s_system._run_genai_perf(owned_job)
-        mock_role.assert_called_once_with(role="frontend", graph_name="my-graph")
+        mock_role.assert_called_once_with(role="frontend", graph_name="my-graph", created_after=CREATED_DT)
         wrapper = mock_run.call_args_list[-1].args[0]
         assert wrapper[wrapper.index("--model") + 1] == "Org/Model"
         assert wrapper[wrapper.index("--port") + 1] == "8000"
@@ -298,6 +303,7 @@ class TestKubeContext:
 @pytest.fixture
 def runner(k8s_system: KubernetesSystem, owned_tr: TestRun, tmp_path: Path) -> KubernetesRunner:
     scenario = TestScenario(name="s", test_runs=[owned_tr])
+    k8s_system.kube_context = "test-context"
     return KubernetesRunner(mode="run", system=k8s_system, test_scenario=scenario, output_path=tmp_path / "scenario")
 
 
@@ -305,19 +311,23 @@ class TestRunner:
     def test_submit_records_uid_and_created_dgd(
         self, runner: KubernetesRunner, k8s_system: KubernetesSystem, owned_tr: TestRun
     ) -> None:
-        with patch.object(k8s_system, "create_owned_dgd", return_value=created_response()) as mock_create:
+        def fake_create(spec: dict, on_created: Callable[[dict], None]) -> dict:
+            on_created(created_response())
+            return created_response()
+
+        with patch.object(KubernetesSystem, "create_owned_dgd", side_effect=fake_create) as mock_create:
             job = runner._submit_test(owned_tr)
         assert mock_create.call_args.args[0]["metadata"]["name"] == "my-graph"
         assert job.uid == UID
         assert job.name == "my-graph"
         assert job.api_version == "nvidia.com/v1beta1"
+        assert job.created_at == CREATED_AT
         assert json.loads((owned_tr.output_path / "created-dgd.json").read_text()) == created_response()
 
     def test_completion_deletes_by_uid(self, runner: KubernetesRunner, owned_job: KubernetesJob) -> None:
-        system = runner.system
         with (
-            patch.object(system, "delete_owned_dgd") as mock_owned,
-            patch.object(system, "_delete_dynamo_graph_deployment") as mock_by_name,
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
+            patch.object(KubernetesSystem, "_delete_dynamo_graph_deployment") as mock_by_name,
         ):
             runner.on_job_completion(owned_job)
         mock_owned.assert_called_once_with(owned_job)
@@ -325,11 +335,10 @@ class TestRunner:
 
     def test_dry_run_completion_touches_nothing(self, runner: KubernetesRunner, owned_job: KubernetesJob) -> None:
         runner.mode = "dry-run"
-        system = runner.system
         with (
             patch("subprocess.run") as mock_run,
-            patch.object(system, "delete_owned_dgd") as mock_owned,
-            patch.object(system, "_delete_dynamo_graph_deployment") as mock_by_name,
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
+            patch.object(KubernetesSystem, "_delete_dynamo_graph_deployment") as mock_by_name,
         ):
             runner.on_job_completion(owned_job)
         mock_run.assert_not_called()
@@ -338,14 +347,14 @@ class TestRunner:
 
     def test_time_limit_expiry_shuts_down_and_fails(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
         owned_tr.time_limit = "1s"
-        with patch.object(runner.system, "create_owned_dgd", return_value=created_response()):
+        with patch.object(KubernetesSystem, "create_owned_dgd", return_value=created_response()):
             job = runner._submit_test(owned_tr)
         runner.jobs.append(job)
         runner._deadlines[owned_tr] = time.monotonic() - 1
 
         with (
-            patch.object(runner.system, "store_logs_for_job"),
-            patch.object(runner.system, "delete_owned_dgd") as mock_owned,
+            patch.object(KubernetesSystem, "store_logs_for_job"),
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
             pytest.raises(TimeoutError, match="exceeded time_limit"),
         ):
             runner.monitor_jobs()
@@ -353,34 +362,166 @@ class TestRunner:
         assert runner.shutting_down
 
 
-class TestShutdownLiveJobs:
-    def test_shuts_down_live_jobs_in_run_mode(self) -> None:
-        runner = MagicMock(mode="run", jobs=[Mock()], shutting_down=False)
-        _shutdown_live_jobs(runner)
-        runner.shutdown.assert_called_once()
-
-    def test_retries_after_earlier_shutdown(self) -> None:
-        runner = MagicMock(mode="run", jobs=[Mock()], shutting_down=True)
-        _shutdown_live_jobs(runner)
-        runner.shutdown.assert_called_once()
-
-    @pytest.mark.parametrize("mode,jobs", [("dry-run", [Mock()]), ("run", [])])
-    def test_skips(self, mode: str, jobs: list) -> None:
-        runner = MagicMock(mode=mode, jobs=jobs, shutting_down=False)
-        _shutdown_live_jobs(runner)
+class TestReapOwnedJobs:
+    def test_owned_job_is_uid_deleted_without_shutdown(self, owned_job: KubernetesJob) -> None:
+        runner = MagicMock(mode="run", jobs=[owned_job], shutting_down=False)
+        _reap_owned_jobs(runner)
+        runner.system.delete_owned_dgd.assert_called_once_with(owned_job)
         runner.shutdown.assert_not_called()
+        assert runner.shutting_down is False
+
+    def test_legacy_job_is_untouched(self, legacy_job: KubernetesJob) -> None:
+        runner = MagicMock(mode="run", jobs=[legacy_job], shutting_down=False)
+        _reap_owned_jobs(runner)
+        runner.system.delete_owned_dgd.assert_not_called()
+        runner.system.kill.assert_not_called()
+        runner.shutdown.assert_not_called()
+
+    @pytest.mark.parametrize("mode,jobs", [("dry-run", [Mock(uid="u")]), ("run", [])])
+    def test_skips(self, mode: str, jobs: list) -> None:
+        runner = MagicMock(mode=mode, jobs=jobs)
+        _reap_owned_jobs(runner)
+        runner.system.delete_owned_dgd.assert_not_called()
 
     def test_execute_experiment_reaps_on_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = MagicMock()
         reaper = Mock()
         monkeypatch.setattr("cloudai.handlers._ensure_installation", Mock(side_effect=RuntimeError("boom")))
         monkeypatch.setattr("cloudai.handlers.generate_reports", Mock())
-        monkeypatch.setattr("cloudai.handlers._shutdown_live_jobs", reaper)
+        monkeypatch.setattr("cloudai.handlers._reap_owned_jobs", reaper)
         with pytest.raises(RuntimeError, match="boom"):
             execute_experiment(runner, [])
         reaper.assert_called_once_with(runner.runner)
 
-    def test_shutdown_error_does_not_mask(self) -> None:
-        runner = MagicMock(mode="run", jobs=[Mock()], shutting_down=False)
-        runner.shutdown.side_effect = RuntimeError("boom")
-        _shutdown_live_jobs(runner)
+    def test_delete_error_does_not_mask(self, owned_job: KubernetesJob) -> None:
+        runner = MagicMock(mode="run", jobs=[owned_job])
+        runner.system.delete_owned_dgd.side_effect = RuntimeError("boom")
+        _reap_owned_jobs(runner)
+
+
+class TestPostCreateFailure:
+    @pytest.mark.parametrize("exc", [client.ApiException(status=502), KeyboardInterrupt()])
+    def test_poll_error_deletes_by_uid_and_propagates(self, k8s_system: KubernetesSystem, exc: BaseException) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+            patch.object(api, "get_namespaced_custom_object", side_effect=exc),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(type(exc)),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+
+    def test_on_created_runs_before_poll_and_failure_reaps(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        seen = []
+        with (
+            patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(client.ApiException),
+        ):
+            k8s_system.create_owned_dgd(
+                dgd_spec(), on_created=lambda c: seen.append((c["metadata"]["uid"], mock_get.call_count))
+            )
+        assert seen == [(UID, 0)]
+        mock_delete.assert_called_once()
+
+    def test_on_created_failure_deletes_by_uid(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(OSError),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock(side_effect=OSError("disk")))
+        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+
+    def test_runner_persists_created_dgd(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
+        api = runner.system.custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(client.ApiException),
+        ):
+            runner._submit_test(owned_tr)
+        assert json.loads((owned_tr.output_path / "created-dgd.json").read_text())["metadata"]["uid"] == UID
+        mock_delete.assert_called_once()
+
+
+class TestPodFreshness:
+    def _pod(self, created: datetime, name: str) -> Mock:
+        pod = Mock()
+        pod.metadata.labels = {"nvidia.com/dynamo-component-type": "frontend"}
+        pod.metadata.name = name
+        pod.metadata.creation_timestamp = created
+        return pod
+
+    def test_older_same_named_pod_is_skipped(self, k8s_system: KubernetesSystem) -> None:
+        old = self._pod(CREATED_DT - timedelta(minutes=5), "old")
+        new = self._pod(CREATED_DT + timedelta(seconds=3), "new")
+        with patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=Mock(items=[old, new])):
+            assert k8s_system._get_dynamo_pod_by_role("frontend", "my-graph", created_after=CREATED_DT) == "new"
+
+    def test_only_older_pod_keeps_waiting(self, k8s_system: KubernetesSystem) -> None:
+        old = self._pod(CREATED_DT - timedelta(minutes=5), "old")
+        with (
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=Mock(items=[old])),
+            pytest.raises(RuntimeError, match="No pod found"),
+        ):
+            k8s_system._get_dynamo_pod_by_role("frontend", "my-graph", created_after=CREATED_DT)
+
+
+class TestOwnedReadiness:
+    def test_frontend_ready_but_dgd_not_ready(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        deployment = {"status": {"conditions": [{"type": "Ready", "status": "False"}]}}
+        with (
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+            patch.object(KubernetesSystem, "_run_genai_perf") as mock_perf,
+            patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
+        ):
+            assert k8s_system._is_dynamo_graph_deployment_running(owned_job)
+        mock_perf.assert_not_called()
+
+    def test_dgd_ready_and_pods_ready_runs_perf(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        deployment = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        with (
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+            patch.object(KubernetesSystem, "_run_genai_perf") as mock_perf,
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", side_effect=RuntimeError("x")),
+            patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
+        ):
+            assert not k8s_system._is_dynamo_graph_deployment_running(owned_job)
+        mock_perf.assert_called_once_with(owned_job)
+
+
+class TestKillAlwaysDeletes:
+    def test_log_error_still_deletes_by_uid(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        with (
+            patch.object(KubernetesSystem, "store_logs_for_job", side_effect=OSError("disk")),
+            patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
+            pytest.raises(OSError),
+        ):
+            k8s_system.kill(owned_job)
+        mock_owned.assert_called_once_with(owned_job)
+
+
+class TestSubmitGuards:
+    def test_requires_kube_context(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
+        runner.system.kube_context = None
+        with (
+            patch.object(KubernetesSystem, "create_owned_dgd") as mock_create,
+            pytest.raises(RuntimeError, match="kube_context"),
+        ):
+            runner._submit_test(owned_tr)
+        mock_create.assert_not_called()
+
+    def test_refuses_multiple_iterations(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
+        owned_tr.iterations = 2
+        with (
+            patch.object(KubernetesSystem, "create_owned_dgd") as mock_create,
+            pytest.raises(RuntimeError, match="iterations"),
+        ):
+            runner._submit_test(owned_tr)
+        mock_create.assert_not_called()

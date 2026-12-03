@@ -52,7 +52,13 @@ class AIDynamoK8sCmdArgs(CmdArgs):
 
 
 class AIDynamoK8sTestDefinition(TestDefinition):
-    """Test definition for a native DynamoGraphDeployment template on Kubernetes."""
+    """
+    Test definition for a native DynamoGraphDeployment template on Kubernetes.
+
+    Requires 'kube_context' in the system config and iterations = 1. Known limits: the time_limit deadline is
+    checked only between monitor polls, the kubectl cp/exec calls use fixed timeouts, and the installer does not
+    use the pinned context.
+    """
 
     model_config = ConfigDict(extra="forbid")
     cmd_args: AIDynamoK8sCmdArgs

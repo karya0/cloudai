@@ -331,19 +331,22 @@ def execute_experiment(
             logging.error("Mixing DSE and non-DSE jobs is not allowed.")
         return successful
     finally:
-        _shutdown_live_jobs(runner.runner)
+        _reap_owned_jobs(runner.runner)
         runner.runner.finish_output(successful)
         generate_reports(system, scenario, runner.runner.scenario_root)
 
 
-def _shutdown_live_jobs(runner: BaseRunner) -> None:
-    """Terminate jobs that are still live after the run loop exits, e.g. on an exception."""
-    if runner.mode != "run" or not runner.jobs:
+def _reap_owned_jobs(runner: BaseRunner) -> None:
+    """Delete, by UID, owned DGDs still live after the run loop exits (e.g. on an exception); others are untouched."""
+    if runner.mode != "run":
         return
-    try:
-        runner.shutdown()
-    except Exception:
-        logging.exception("Failed to terminate live jobs")
+    for job in list(runner.jobs):
+        if getattr(job, "uid", None) is None:
+            continue
+        try:
+            runner.system.delete_owned_dgd(job)  # type: ignore[attr-defined]
+        except Exception:
+            logging.exception(f"Failed to delete owned job {job.id}")
 
 
 def handle_generate_report(args: argparse.Namespace) -> int:
