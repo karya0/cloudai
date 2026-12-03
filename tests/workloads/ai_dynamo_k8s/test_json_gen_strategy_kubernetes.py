@@ -17,7 +17,7 @@
 
 import copy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -187,7 +187,7 @@ def test_null_labels_in_template_metadata_are_treated_as_empty(
     for comp in template["spec"]["components"]:
         comp["podTemplate"].setdefault("metadata", {})["labels"] = None
     gen = json_gen_for(k8s_system, base_tr, make_tdef())
-    out = gen.apply_overrides(template, gen.test_run.test)
+    out = gen.apply_overrides(template, cast(AIDynamoK8sTestDefinition, gen.test_run.test))
     run_id = out["metadata"]["labels"][RUN_ID_LABEL]
     for comp in out["spec"]["components"]:
         assert comp["podTemplate"]["metadata"]["labels"] == {RUN_ID_LABEL: run_id}
@@ -199,6 +199,6 @@ def test_null_pod_template_metadata_is_treated_as_empty(
     for comp in template["spec"]["components"]:
         comp["podTemplate"]["metadata"] = None
     gen = json_gen_for(k8s_system, base_tr, make_tdef())
-    out = gen.apply_overrides(template, gen.test_run.test)
+    out = gen.apply_overrides(template, cast(AIDynamoK8sTestDefinition, gen.test_run.test))
     for comp in out["spec"]["components"]:
         assert RUN_ID_LABEL in comp["podTemplate"]["metadata"]["labels"]

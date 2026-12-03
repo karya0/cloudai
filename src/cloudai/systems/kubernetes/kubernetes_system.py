@@ -24,6 +24,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
+import urllib3
+
 if TYPE_CHECKING:
     import kubernetes as k8s
 
@@ -35,6 +37,7 @@ from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
 LOST_CREATE_POLL_WINDOW = 60
 LOST_CREATE_POLL_INTERVAL = 3
+LOST_CREATE_REQUEST_TIMEOUT = 10
 
 
 class KubernetesSystem(System):
@@ -586,8 +589,9 @@ class KubernetesSystem(System):
         self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
         self._genai_perf_completed = False
 
-    def _delete_dgd_by_uid(self, name: str, version: str, uid: str) -> None:
+    def _delete_dgd_by_uid(self, name: str, version: str, uid: str, request_timeout: float | None = None) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
+        extra: dict[str, Any] = {} if request_timeout is None else {"_request_timeout": request_timeout}
         try:
             self.custom_objects_api.delete_namespaced_custom_object(
                 group="nvidia.com",
@@ -596,6 +600,7 @@ class KubernetesSystem(System):
                 plural="dynamographdeployments",
                 name=name,
                 body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=uid)),
+                **extra,
             )
         except lazy.k8s.client.ApiException as e:
             if e.status == 404:
@@ -797,14 +802,19 @@ class KubernetesSystem(System):
         except Exception:
             logging.exception(f"on_created failed for DynamoGraphDeployment '{name}' (uid={meta['uid']})")
         try:
-            self._delete_dgd_by_uid(name, version, meta["uid"])
+            self._delete_dgd_by_uid(name, version, meta["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT)
         except Exception:
             logging.exception(
                 f"Failed to delete DynamoGraphDeployment '{name}' (uid={meta['uid']}) after a lost create response"
             )
 
     def _poll_for_dgd(self, name: str, version: str) -> dict | None:
-        """GET the DGD, retrying 404 for LOST_CREATE_POLL_WINDOW seconds; other errors propagate."""
+        """
+        GET the DGD until it appears or LOST_CREATE_POLL_WINDOW seconds (wall clock) pass.
+
+        A 404 or a request timeout counts as "not seen"; other errors propagate.
+        """
+        deadline = time.monotonic() + LOST_CREATE_POLL_WINDOW
         attempts = max(1, LOST_CREATE_POLL_WINDOW // max(1, LOST_CREATE_POLL_INTERVAL)) + 1
         for attempt in range(attempts):
             try:
@@ -816,13 +826,17 @@ class KubernetesSystem(System):
                         namespace=self.default_namespace,
                         plural="dynamographdeployments",
                         name=name,
+                        _request_timeout=LOST_CREATE_REQUEST_TIMEOUT,
                     ),
                 )
             except lazy.k8s.client.ApiException as e:
                 if e.status != 404:
                     raise
-            if attempt < attempts - 1:
-                time.sleep(LOST_CREATE_POLL_INTERVAL)
+            except (TimeoutError, urllib3.exceptions.TimeoutError):
+                logging.debug(f"GET of DynamoGraphDeployment '{name}' timed out; treating as not seen")
+            if attempt == attempts - 1 or time.monotonic() >= deadline:
+                break
+            time.sleep(LOST_CREATE_POLL_INTERVAL)
         return None
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:

@@ -233,6 +233,22 @@ class TestCreateOwnedDgd:
             k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock(side_effect=OSError("disk")))
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
+    def test_lost_create_get_timeouts_count_as_not_seen_and_end_at_deadline(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        clock = iter(range(0, 1000, 25))
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=TimeoutError("stalled")) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.sleep"),
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.monotonic", side_effect=lambda: next(clock)),
+            pytest.raises(TimeoutError, match="lost"),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        assert mock_get.call_count == 3
+        assert all(c.kwargs["_request_timeout"] == 10 for c in mock_get.call_args_list)
+        mock_delete.assert_not_called()
+
     def test_lost_create_response_get_failure_logs_and_reraises_original(
         self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture
     ) -> None:
