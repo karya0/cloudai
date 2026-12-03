@@ -245,9 +245,25 @@ class TestCreateOwnedDgd:
             pytest.raises(TimeoutError, match="lost"),
         ):
             k8s_system.create_owned_dgd(dgd_spec())
-        assert mock_get.call_count == 3
+        assert mock_get.call_count == 1
         assert all(c.kwargs["_request_timeout"] == 10 for c in mock_get.call_args_list)
         mock_delete.assert_not_called()
+
+    def test_lost_create_poll_clamps_last_get_timeout_to_remaining_budget(self, k8s_system: KubernetesSystem) -> None:
+        api = k8s_system.custom_objects_api
+        # deadline = 0 + 60; each GET then costs 1s of clock after its remaining check
+        clock = iter([0, 0, 50, 56, 56, 61, 100])
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=TimeoutError("stalled")) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object"),
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.sleep") as mock_sleep,
+            patch("cloudai.systems.kubernetes.kubernetes_system.time.monotonic", side_effect=lambda: next(clock)),
+            pytest.raises(TimeoutError, match="lost"),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec())
+        assert [c.kwargs["_request_timeout"] for c in mock_get.call_args_list] == [10, 4]
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [3, 3]
 
     def test_lost_create_response_get_failure_logs_and_reraises_original(
         self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture

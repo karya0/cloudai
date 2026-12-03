@@ -815,8 +815,10 @@ class KubernetesSystem(System):
         A 404 or a request timeout counts as "not seen"; other errors propagate.
         """
         deadline = time.monotonic() + LOST_CREATE_POLL_WINDOW
-        attempts = max(1, LOST_CREATE_POLL_WINDOW // max(1, LOST_CREATE_POLL_INTERVAL)) + 1
-        for attempt in range(attempts):
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
             try:
                 return cast(
                     dict,
@@ -826,7 +828,7 @@ class KubernetesSystem(System):
                         namespace=self.default_namespace,
                         plural="dynamographdeployments",
                         name=name,
-                        _request_timeout=LOST_CREATE_REQUEST_TIMEOUT,
+                        _request_timeout=min(LOST_CREATE_REQUEST_TIMEOUT, remaining),
                     ),
                 )
             except lazy.k8s.client.ApiException as e:
@@ -834,10 +836,10 @@ class KubernetesSystem(System):
                     raise
             except (TimeoutError, urllib3.exceptions.TimeoutError):
                 logging.debug(f"GET of DynamoGraphDeployment '{name}' timed out; treating as not seen")
-            if attempt == attempts - 1 or time.monotonic() >= deadline:
-                break
-            time.sleep(LOST_CREATE_POLL_INTERVAL)
-        return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(LOST_CREATE_POLL_INTERVAL, remaining))
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:
         api_version = job_spec.get("apiVersion", "")
