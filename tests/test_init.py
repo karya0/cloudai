@@ -31,6 +31,7 @@ from cloudai.workloads.ai_dynamo import (
     AIDynamoSlurmCommandGenStrategy,
     AIDynamoTestDefinition,
 )
+from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sJsonGenStrategy, AIDynamoK8sTestDefinition
 from cloudai.workloads.aiconfig import AiconfiguratorStandaloneCommandGenStrategy, AiconfiguratorTestDefinition
 from cloudai.workloads.bash_cmd import BashCmdCommandGenStrategy, BashCmdTestDefinition
 from cloudai.workloads.chakra_replay import (
@@ -180,6 +181,7 @@ JSON_GEN_STRATEGIES = {
     (KubernetesSystem, SleepTestDefinition): SleepKubernetesJsonGenStrategy,
     (RunAISystem, NCCLTestDefinition): NcclTestRunAIJsonGenStrategy,
     (KubernetesSystem, AIDynamoTestDefinition): AIDynamoKubernetesJsonGenStrategy,
+    (KubernetesSystem, AIDynamoK8sTestDefinition): AIDynamoK8sJsonGenStrategy,
 }
 GRADING_STRATEGIES = {
     (SlurmSystem, ChakraReplayTestDefinition): ChakraReplayGradingStrategy,
@@ -247,7 +249,7 @@ def test_installers():
 
 def test_definitions():
     test_defs = Registry().test_definitions_map
-    assert len(test_defs) == 29
+    assert len(test_defs) == 30
     for tdef in [
         ("UCCTest", UCCTestDefinition),
         ("DDLBTest", DDLBTestDefinition),
@@ -267,6 +269,7 @@ def test_definitions():
         ("TritonInference", TritonInferenceTestDefinition),
         ("NIXLBench", NIXLBenchTestDefinition),
         ("AIDynamo", AIDynamoTestDefinition),
+        ("AIDynamoK8s", AIDynamoK8sTestDefinition),
         ("BashCmd", BashCmdTestDefinition),
         ("NixlEP", NixlEPTestDefinition),
         ("NixlPerftest", NixlPerftestTestDefinition),

@@ -64,6 +64,7 @@ def register_all():
         AIDynamoSlurmCommandGenStrategy,
         AIDynamoTestDefinition,
     )
+    from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sJsonGenStrategy, AIDynamoK8sTestDefinition
     from cloudai.workloads.aiconfig import (
         AiconfiguratorReportGenerationStrategy,
         AiconfiguratorStandaloneCommandGenStrategy,
@@ -215,6 +216,7 @@ def register_all():
     Registry().add_json_gen_strategy(KubernetesSystem, SleepTestDefinition, SleepKubernetesJsonGenStrategy)
     Registry().add_json_gen_strategy(KubernetesSystem, NCCLTestDefinition, NcclTestKubernetesJsonGenStrategy)
     Registry().add_json_gen_strategy(KubernetesSystem, AIDynamoTestDefinition, AIDynamoKubernetesJsonGenStrategy)
+    Registry().add_json_gen_strategy(KubernetesSystem, AIDynamoK8sTestDefinition, AIDynamoK8sJsonGenStrategy)
     Registry().add_json_gen_strategy(RunAISystem, NCCLTestDefinition, NcclTestRunAIJsonGenStrategy)
 
     Registry().add_grading_strategy(SlurmSystem, NCCLTestDefinition, NcclTestGradingStrategy)
@@ -303,6 +305,7 @@ def register_all():
     Registry().add_test_definition("NIXLBench", NIXLBenchTestDefinition)
     Registry().add_test_definition("NixlEP", NixlEPTestDefinition)
     Registry().add_test_definition("AIDynamo", AIDynamoTestDefinition)
+    Registry().add_test_definition("AIDynamoK8s", AIDynamoK8sTestDefinition)
     Registry().add_test_definition("BashCmd", BashCmdTestDefinition)
     Registry().add_test_definition("SRTSlurm", SRTSlurmTestDefinition)
     Registry().add_test_definition("NixlPerftest", NixlPerftestTestDefinition)

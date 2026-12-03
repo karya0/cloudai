@@ -31,6 +31,7 @@ import cloudai.models.output
 from cloudai.configurator.env_params import validate_domain_randomization_active
 from cloudai.core import (
     BaseInstaller,
+    BaseRunner,
     CloudAIGymEnv,
     Installable,
     MissingTestError,
@@ -330,8 +331,19 @@ def execute_experiment(
             logging.error("Mixing DSE and non-DSE jobs is not allowed.")
         return successful
     finally:
+        _shutdown_live_jobs(runner.runner)
         runner.runner.finish_output(successful)
         generate_reports(system, scenario, runner.runner.scenario_root)
+
+
+def _shutdown_live_jobs(runner: BaseRunner) -> None:
+    """Terminate jobs that are still live after the run loop exits, e.g. on an exception."""
+    if runner.mode != "run" or not runner.jobs:
+        return
+    try:
+        runner.shutdown()
+    except Exception:
+        logging.exception("Failed to terminate live jobs")
 
 
 def handle_generate_report(args: argparse.Namespace) -> int:

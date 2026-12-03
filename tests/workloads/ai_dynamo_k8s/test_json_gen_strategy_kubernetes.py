@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from cloudai.core import TestRun
+from cloudai.systems.kubernetes import KubernetesSystem
+from cloudai.workloads.ai_dynamo_k8s import (
+    AIDynamoK8sCmdArgs,
+    AIDynamoK8sJsonGenStrategy,
+    AIDynamoK8sTestDefinition,
+)
+
+TEMPLATE = Path("conf/experimental/ai_dynamo_k8s/dgd/vllm_disagg_router.yaml")
+
+
+def make_tdef(**overrides: Any) -> AIDynamoK8sTestDefinition:
+    cmd_args = {
+        "dgd_template": TEMPLATE,
+        "dgd_name": "my-graph",
+        "image": "registry.example/dynamo/vllm-runtime@sha256:abc",
+        "model": "Org/Model-7B",
+        **overrides,
+    }
+    return AIDynamoK8sTestDefinition(
+        name="dgd",
+        description="d",
+        test_template_name="AIDynamoK8s",
+        cmd_args=AIDynamoK8sCmdArgs.model_validate(cmd_args),
+    )
+
+
+@pytest.fixture
+def template() -> dict:
+    with TEMPLATE.open() as f:
+        return yaml.safe_load(f)
+
+
+def json_gen_for(k8s_system: KubernetesSystem, base_tr: TestRun, tdef: AIDynamoK8sTestDefinition):
+    base_tr.test = tdef
+    base_tr.output_path.mkdir(parents=True, exist_ok=True)
+    return AIDynamoK8sJsonGenStrategy(k8s_system, base_tr)
+
+
+def components(deployment: dict) -> dict[str, dict]:
+    return {c["name"]: c for c in deployment["spec"]["components"]}
+
+
+def main_container(component: dict) -> dict:
+    return next(c for c in component["podTemplate"]["spec"]["containers"] if c["name"] == "main")
+
+
+def test_golden_only_overrides_change(k8s_system: KubernetesSystem, base_tr: TestRun, template: dict) -> None:
+    tdef = make_tdef(replicas={"decode": 3, "prefill": 1}, router_mode="round-robin", extra_env={"FOO": "bar"})
+    deployment = json_gen_for(k8s_system, base_tr, tdef).gen_json()
+
+    expected = copy.deepcopy(template)
+    expected["metadata"]["name"] = "my-graph"
+    comps = components(expected)
+    for comp in comps.values():
+        main = main_container(comp)
+        main["image"] = tdef.cmd_args.image
+        main.setdefault("env", []).append({"name": "FOO", "value": "bar"})
+    main_container(comps["Frontend"])["env"][0]["value"] = "round-robin"
+    for name in ("decode", "prefill"):
+        main_container(comps[name])["args"][1] = "Org/Model-7B"
+    comps["decode"]["replicas"] = 3
+    comps["prefill"]["replicas"] = 1
+
+    assert deployment == expected
+    assert deployment["apiVersion"] == "nvidia.com/v1beta1"
+    assert template == yaml.safe_load(TEMPLATE.read_text()), "template must not be mutated"
+
+
+def test_identity_when_overrides_match_template(k8s_system: KubernetesSystem, base_tr: TestRun, template: dict) -> None:
+    tdef = make_tdef(
+        dgd_name=template["metadata"]["name"],
+        image="nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag",
+        model="Qwen/Qwen3-0.6B",
+        router_mode="kv",
+    )
+    assert json_gen_for(k8s_system, base_tr, tdef).gen_json() == template
+
+
+def test_frontend_gets_router_mode(k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+    deployment = json_gen_for(k8s_system, base_tr, make_tdef(router_mode="random")).gen_json()
+
+    comps = components(deployment)
+    frontend_env = main_container(comps["Frontend"])["env"]
+    assert [e for e in frontend_env if e["name"] == "DYN_ROUTER_MODE"] == [
+        {"name": "DYN_ROUTER_MODE", "value": "random"}
+    ]
+    for name in ("decode", "prefill"):
+        assert "env" not in main_container(comps[name])
+
+
+def test_router_mode_unset_keeps_template(k8s_system: KubernetesSystem, base_tr: TestRun, template: dict) -> None:
+    deployment = json_gen_for(k8s_system, base_tr, make_tdef()).gen_json()
+    assert (
+        main_container(components(deployment)["Frontend"])["env"]
+        == main_container(components(template)["Frontend"])["env"]
+    )
+
+
+def test_unknown_replicas_component_raises(k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+    with pytest.raises(ValueError, match="not in the template"):
+        json_gen_for(k8s_system, base_tr, make_tdef(replicas={"nope": 1})).gen_json()
+
+
+def test_gen_json_writes_deployment_yaml(k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+    json_gen = json_gen_for(k8s_system, base_tr, make_tdef())
+    deployment = json_gen.gen_json()
+    written = yaml.safe_load((base_tr.output_path / json_gen.DEPLOYMENT_FILE_NAME).read_text())
+    assert written == deployment
+    assert "namespace" not in deployment["metadata"]
+
+
+@pytest.mark.parametrize("name", ["Bad_Name", "-lead", "a" * 64])
+def test_invalid_dgd_name_rejected(name: str) -> None:
+    with pytest.raises(ValueError, match="dgd_name"):
+        make_tdef(dgd_name=name)
+
+
+def test_was_run_successful(base_tr: TestRun) -> None:
+    tdef = make_tdef()
+    base_tr.test = tdef
+    base_tr.output_path.mkdir(parents=True, exist_ok=True)
+    assert not tdef.was_run_successful(base_tr).is_successful
+    (base_tr.output_path / tdef.success_marker).touch()
+    assert not tdef.was_run_successful(base_tr).is_successful
+    (base_tr.output_path / tdef.cmd_args.genai_perf.report_name).touch()
+    assert tdef.was_run_successful(base_tr).is_successful

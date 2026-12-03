@@ -31,11 +31,14 @@ from cloudai.util.lazy_imports import lazy
 
 from .kubernetes_job import KubernetesJob
 
+DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
+
 
 class KubernetesSystem(System):
     """Represents a Kubernetes system."""
 
     kube_config_path: Path
+    kube_context: str | None = None
     default_namespace: str
     scheduler: str = "kubernetes"
     monitor_interval: float = 1.0
@@ -45,6 +48,7 @@ class KubernetesSystem(System):
     _batch_v1: Optional[k8s.client.BatchV1Api] = None
     _custom_objects_api: Optional[k8s.client.CustomObjectsApi] = None
     _genai_perf_completed: bool = False
+    _kube_config_file: Optional[Path] = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state for pickling, excluding non-picklable Kubernetes client objects."""
@@ -85,7 +89,11 @@ class KubernetesSystem(System):
 
         # Instantiate Kubernetes APIs
         logging.debug(f"Loading kube config from: {kube_config_path}")
-        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path))
+        self._kube_config_file = kube_config_path
+        if self.kube_context:
+            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), context=self.kube_context)
+        else:
+            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path))
 
         self._core_v1 = lazy.k8s.client.CoreV1Api()
         self._batch_v1 = lazy.k8s.client.BatchV1Api()
@@ -133,9 +141,30 @@ class KubernetesSystem(System):
         """
         pass
 
+    def kubectl_cmd(self, *args: str) -> list[str]:
+        """Return a kubectl command line; with kube_context set it pins --kubeconfig and --context."""
+        cmd = ["kubectl"]
+        if self.kube_context:
+            if self._kube_config_file is not None:
+                cmd.extend(["--kubeconfig", str(self._kube_config_file)])
+            cmd.extend(["--context", self.kube_context])
+        return [*cmd, *args]
+
+    @staticmethod
+    def _dgd_version(api_version: str) -> str:
+        """Return the version part of a DGD apiVersion such as 'nvidia.com/v1beta1'; default v1alpha1."""
+        return api_version.split("/", 1)[1] if "/" in api_version else "v1alpha1"
+
+    @staticmethod
+    def _owned_dgd_name(job: KubernetesJob) -> str | None:
+        """Return the DGD name when the job runs an ai_dynamo_k8s graph, else None."""
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        return job.name if isinstance(job.test_run.test, AIDynamoK8sTestDefinition) else None
+
     def get_network_attachment_definitions(self) -> list[str]:
         """Return all NetworkAttachmentDefinitions in the cluster as 'namespace/name' strings."""
-        cmd = ["kubectl", "get", "network-attachment-definitions", "--all-namespaces", "-o", "json"]
+        cmd = self.kubectl_cmd("get", "network-attachment-definitions", "--all-namespaces", "-o", "json")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -272,8 +301,15 @@ class KubernetesSystem(System):
                 )
                 raise
 
+    def _get_pods_cmd(self, graph_name: str | None) -> list[str]:
+        cmd = self.kubectl_cmd("get", "pods", "-n", self.default_namespace)
+        if graph_name is not None:
+            cmd.extend(["-l", f"{DGD_NAME_LABEL}={graph_name}"])
+        return cmd
+
     def are_vllm_pods_ready(self, job: KubernetesJob) -> bool:
-        cmd = ["kubectl", "get", "pods", "-n", self.default_namespace]
+        graph_name = self._owned_dgd_name(job)
+        cmd = self._get_pods_cmd(graph_name)
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -292,7 +328,7 @@ class KubernetesSystem(System):
                 continue
 
             pod_name = columns[0]
-            if job.name not in pod_name:
+            if graph_name is None and job.name not in pod_name:
                 continue
 
             vllm_pods_found = True
@@ -321,8 +357,14 @@ class KubernetesSystem(System):
 
         return all_ready
 
-    def _get_dynamo_pod_by_role(self, role: str) -> str:
-        for pod in self.core_v1.list_namespaced_pod(namespace=self.default_namespace).items:
+    def _get_dynamo_pod_by_role(self, role: str, graph_name: str | None = None) -> str:
+        if graph_name is None:
+            pods = self.core_v1.list_namespaced_pod(namespace=self.default_namespace)
+        else:
+            pods = self.core_v1.list_namespaced_pod(
+                namespace=self.default_namespace, label_selector=f"{DGD_NAME_LABEL}={graph_name}"
+            )
+        for pod in pods.items:
             labels = pod.metadata.labels
             logging.debug(f"Found pod: {pod.metadata.name} with labels: {labels}")
             if labels and str(labels.get("nvidia.com/dynamo-component", "")).lower() == role.lower():  # v0.6.x
@@ -333,29 +375,35 @@ class KubernetesSystem(System):
 
     def _run_genai_perf(self, job: KubernetesJob) -> None:
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIDynamoTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
-        if not isinstance(job.test_run.test, AIDynamoTestDefinition):
-            raise TypeError("Test definition must be an instance of AIDynamoTestDefinition")
-        tdef = cast(AIDynamoTestDefinition, job.test_run.test)
+        tdef = job.test_run.test
+        if isinstance(tdef, AIDynamoK8sTestDefinition):
+            model, port, endpoint = tdef.cmd_args.model, tdef.cmd_args.port, tdef.cmd_args.endpoint
+        elif isinstance(tdef, AIDynamoTestDefinition):
+            model, port, endpoint = tdef.cmd_args.dynamo.model, tdef.cmd_args.dynamo.port, tdef.cmd_args.dynamo.endpoint
+        else:
+            raise TypeError(
+                "Test definition must be an instance of AIDynamoTestDefinition or AIDynamoK8sTestDefinition"
+            )
 
         genai_perf_results_path = "/tmp/cloudai/genai-perf"
-        frontend_pod = self._get_dynamo_pod_by_role(role="frontend")
+        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", graph_name=self._owned_dgd_name(job))
 
         wrapper_script_path = tdef.cmd_args.genai_perf.script.installed_path
 
         pod_wrapper_path = "/tmp/genai_perf.sh"
 
         logging.debug(f"Copying wrapper script {wrapper_script_path} to pod {frontend_pod}")
-        cp_wrapper_cmd = [
-            "kubectl",
+        cp_wrapper_cmd = self.kubectl_cmd(
             "cp",
             str(wrapper_script_path),
             f"{self.default_namespace}/{frontend_pod}:{pod_wrapper_path}",
-        ]
+        )
         subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, check=True)
 
         chmod_cmd = ["chmod", "+x", pod_wrapper_path]
-        kubectl_exec_cmd = ["kubectl", "exec", "-n", self.default_namespace, frontend_pod, "--", *chmod_cmd]
+        kubectl_exec_cmd = self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "--", *chmod_cmd)
         logging.debug(f"Making wrapper script executable in pod={frontend_pod}")
         try:
             result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10, check=True)
@@ -390,19 +438,19 @@ class KubernetesSystem(System):
             "--gpus-per-node",
             str(self.gpus_per_node),
             "--model",
-            tdef.cmd_args.dynamo.model,
+            model,
             "--url",
             "http://localhost",
             "--port",
-            str(tdef.cmd_args.dynamo.port),
+            str(port),
             "--endpoint",
-            tdef.cmd_args.dynamo.endpoint,
+            endpoint,
             *genai_perf_config,
             "--",
             *genai_perf_cmd_parts,
         ]
 
-        kubectl_exec_cmd = ["kubectl", "exec", "-n", self.default_namespace, frontend_pod, "--", *wrapper_cmd]
+        kubectl_exec_cmd = self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "--", *wrapper_cmd)
         logging.debug(f"Executing genai-perf in pod={frontend_pod} cmd={kubectl_exec_cmd}")
         try:
             result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10)
@@ -419,15 +467,15 @@ class KubernetesSystem(System):
 
     def _copy_genai_perf_results(self, job: KubernetesJob, frontend_pod: str, genai_perf_results_path: str) -> None:
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIDynamoTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
-        tdef = cast(AIDynamoTestDefinition, job.test_run.test)
-        assert isinstance(tdef, AIDynamoTestDefinition)
-        cmd = [
-            "kubectl",
+        tdef = job.test_run.test
+        assert isinstance(tdef, (AIDynamoTestDefinition, AIDynamoK8sTestDefinition))
+        cmd = self.kubectl_cmd(
             "cp",
             f"{self.default_namespace}/{frontend_pod}:{genai_perf_results_path}",
             str(job.test_run.output_path),
-        ]
+        )
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
@@ -463,9 +511,10 @@ class KubernetesSystem(System):
             self._run_genai_perf(job)
             self._genai_perf_completed = True
 
+            graph_name = self._owned_dgd_name(job)
             for pod_role in {"decode", "prefill", "frontend"}:
                 try:
-                    pod_name = self._get_dynamo_pod_by_role(pod_role)
+                    pod_name = self._get_dynamo_pod_by_role(pod_role, graph_name=graph_name)
                     logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
                     logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
                     with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
@@ -479,7 +528,7 @@ class KubernetesSystem(System):
             dict,
             self.custom_objects_api.get_namespaced_custom_object(
                 group="nvidia.com",
-                version="v1alpha1",
+                version=self._dgd_version(job.api_version),
                 namespace=self.default_namespace,
                 plural="dynamographdeployments",
                 name=job.name,
@@ -497,7 +546,37 @@ class KubernetesSystem(System):
         """
         k_job: KubernetesJob = cast(KubernetesJob, job)
         self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
-        self.delete_job(k_job.name, k_job.kind)
+        if self._owned_dgd_name(k_job) is not None:
+            self.delete_owned_dgd(k_job)
+        else:
+            self.delete_job(k_job.name, k_job.kind)
+
+    def delete_owned_dgd(self, job: KubernetesJob) -> None:
+        """Delete an ai_dynamo_k8s DGD by UID precondition; never by name alone. 404 counts as deleted."""
+        if job.uid is None:
+            logging.warning(f"DynamoGraphDeployment '{job.name}' has no recorded UID; not deleting it.")
+            return
+        self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
+        self._genai_perf_completed = False
+
+    def _delete_dgd_by_uid(self, name: str, version: str, uid: str) -> None:
+        logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
+        try:
+            self.custom_objects_api.delete_namespaced_custom_object(
+                group="nvidia.com",
+                version=version,
+                namespace=self.default_namespace,
+                plural="dynamographdeployments",
+                name=name,
+                body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=uid)),
+            )
+        except lazy.k8s.client.ApiException as e:
+            if e.status == 404:
+                logging.debug(f"DynamoGraphDeployment '{name}' (uid={uid}) already deleted.")
+            elif e.status == 409:
+                logging.error(f"DynamoGraphDeployment '{name}' now has a different UID than {uid}; not deleting it.")
+            else:
+                raise
 
     def delete_job(self, job_name: str, job_kind: str) -> None:
         if "mpijob" in job_kind.lower():
@@ -559,7 +638,7 @@ class KubernetesSystem(System):
 
     def _delete_dynamo_graph_deployment(self, job_name: str) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{job_name}'")
-        cmd = ["kubectl", "delete", "dgd", job_name, "-n", self.default_namespace]
+        cmd = self.kubectl_cmd("delete", "dgd", job_name, "-n", self.default_namespace)
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")
@@ -588,13 +667,51 @@ class KubernetesSystem(System):
         # Wait for the job to be observable by Kubernetes
         start_time = time.time()
         while time.time() - start_time < timeout:
-            if self._is_job_observable(job_name, job_spec.get("kind", "")):
+            if self._is_job_observable(job_name, job_spec.get("kind", ""), job_spec.get("apiVersion", "")):
                 logging.debug(f"Job '{job_name}' is now observable.")
                 return job_name
             logging.debug(f"Waiting for job '{job_name}' to become observable...")
             time.sleep(interval)
 
         raise TimeoutError(f"Job '{job_name}' was not observable within {timeout} seconds.")
+
+    def create_owned_dgd(self, job_spec: Dict[Any, Any], timeout: int = 60, interval: int = 1) -> dict[str, Any]:
+        """
+        Create an ai_dynamo_k8s DynamoGraphDeployment without touching any existing graph.
+
+        Unlike create_job, nothing is deleted before or after a failed create: a DGD that already exists
+        (409 AlreadyExists) fails the run.
+
+        Returns:
+            dict[str, Any]: The create response, including metadata.uid.
+        """
+        name = job_spec["metadata"]["name"]
+        version = self._dgd_version(job_spec.get("apiVersion", ""))
+        try:
+            created = self.custom_objects_api.create_namespaced_custom_object(
+                group="nvidia.com",
+                version=version,
+                namespace=self.default_namespace,
+                plural="dynamographdeployments",
+                body=job_spec,
+            )
+        except lazy.k8s.client.ApiException as e:
+            if e.status == 409:
+                raise RuntimeError(
+                    f"DynamoGraphDeployment '{name}' already exists in namespace '{self.default_namespace}'; "
+                    "refusing to replace it."
+                ) from e
+            raise
+        created = cast(dict, created)
+        logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata'].get('uid')}")
+
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            if self._is_dynamo_graph_deployment_observable(name, version):
+                return created
+            time.sleep(interval)
+        self._delete_dgd_by_uid(name, version, created["metadata"]["uid"])
+        raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
 
     def _create_job(self, job_spec: Dict[Any, Any]) -> str:
         api_version = job_spec.get("apiVersion", "")
@@ -646,7 +763,7 @@ class KubernetesSystem(System):
         try:
             api_response = self.custom_objects_api.create_namespaced_custom_object(
                 group="nvidia.com",
-                version="v1alpha1",
+                version=self._dgd_version(job_spec.get("apiVersion", "")),
                 namespace=self.default_namespace,
                 plural="dynamographdeployments",
                 body=job_spec,
@@ -660,7 +777,7 @@ class KubernetesSystem(System):
         logging.debug(f"DynamoGraphDeployment '{job_name}' created with status: {api_response.get('status')}")
         return job_name
 
-    def _is_job_observable(self, job_name: str, job_kind: str) -> bool:
+    def _is_job_observable(self, job_name: str, job_kind: str, api_version: str = "") -> bool:
         logging.debug(f"Checking if job '{job_name}' of kind '{job_kind}' is observable.")
 
         if "mpijob" in job_kind.lower():
@@ -668,7 +785,7 @@ class KubernetesSystem(System):
         elif "job" in job_kind.lower():
             return self._is_batch_job_observable(job_name)
         elif "dynamographdeployment" in job_kind.lower():
-            return self._is_dynamo_graph_deployment_observable(job_name)
+            return self._is_dynamo_graph_deployment_observable(job_name, self._dgd_version(api_version))
         else:
             logging.error(f"Unsupported job kind: '{job_kind}'")
             return False
@@ -716,13 +833,13 @@ class KubernetesSystem(System):
                 )
                 raise
 
-    def _is_dynamo_graph_deployment_observable(self, job_name: str) -> bool:
+    def _is_dynamo_graph_deployment_observable(self, job_name: str, version: str = "v1alpha1") -> bool:
         logging.debug(f"Attempting to observe DynamoGraphDeployment '{job_name}'.")
         try:
             api_instance = self.custom_objects_api
             deployment = api_instance.get_namespaced_custom_object(
                 group="nvidia.com",
-                version="v1alpha1",
+                version=version,
                 namespace=self.default_namespace,
                 plural="dynamographdeployments",
                 name=job_name,

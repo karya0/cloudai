@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+import copy
+from typing import Any, Dict, cast
+
+import yaml
+
+from cloudai.core import JsonGenStrategy
+
+from .ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+
+class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
+    """Load a native DynamoGraphDeployment template and apply the test's overrides."""
+
+    DEPLOYMENT_FILE_NAME = "deployment.yaml"
+    MAIN_CONTAINER = "main"
+
+    def gen_json(self) -> Dict[Any, Any]:
+        tdef = cast(AIDynamoK8sTestDefinition, self.test_run.test)
+        with tdef.cmd_args.dgd_template.open() as f:
+            template = yaml.safe_load(f)
+
+        deployment = self.apply_overrides(template, tdef)
+
+        with (self.test_run.output_path / self.DEPLOYMENT_FILE_NAME).open("w") as f:
+            yaml.safe_dump(deployment, f)
+
+        return deployment
+
+    def apply_overrides(self, template: dict[str, Any], tdef: AIDynamoK8sTestDefinition) -> dict[str, Any]:
+        args = tdef.cmd_args
+        deployment = copy.deepcopy(template)
+        deployment.setdefault("metadata", {})["name"] = args.dgd_name
+
+        components = deployment.get("spec", {}).get("components", [])
+        names = {c.get("name") for c in components}
+        unknown = set(args.replicas) - names
+        if unknown:
+            raise ValueError(f"replicas set for components not in the template: {sorted(unknown)}")
+
+        model_replaced = False
+        frontends = 0
+        for component in components:
+            main = self._main_container(component)
+            main["image"] = args.image
+            model_replaced = self._replace_model(main, args.model) or model_replaced
+            if component.get("name") in args.replicas:
+                component["replicas"] = args.replicas[component["name"]]
+            if component.get("type") == "frontend":
+                frontends += 1
+                if args.router_mode is not None:
+                    self._set_env(main, "DYN_ROUTER_MODE", args.router_mode)
+            for name, value in args.extra_env.items():
+                self._set_env(main, name, value)
+
+        if not model_replaced:
+            raise ValueError("No component in the DGD template has a '--model' argument to override")
+        if args.router_mode is not None and frontends == 0:
+            raise ValueError("router_mode is set but the DGD template has no frontend component")
+        return deployment
+
+    def _main_container(self, component: dict[str, Any]) -> dict[str, Any]:
+        containers = component.get("podTemplate", {}).get("spec", {}).get("containers", [])
+        for container in containers:
+            if container.get("name") == self.MAIN_CONTAINER:
+                return container
+        raise ValueError(f"Component '{component.get('name')}' has no '{self.MAIN_CONTAINER}' container")
+
+    @staticmethod
+    def _replace_model(container: dict[str, Any], model: str) -> bool:
+        container_args = container.get("args", [])
+        replaced = False
+        for i, arg in enumerate(container_args[:-1]):
+            if arg == "--model":
+                container_args[i + 1] = model
+                replaced = True
+        return replaced
+
+    @staticmethod
+    def _set_env(container: dict[str, Any], name: str, value: str) -> None:
+        env = container.setdefault("env", [])
+        for item in env:
+            if item.get("name") == name:
+                item.pop("valueFrom", None)
+                item["value"] = value
+                return
+        env.append({"name": name, "value": value})
