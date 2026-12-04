@@ -89,8 +89,8 @@ def _read_run(output_path: Path, report_name: str) -> dict | str:
         return f"{export} is not a regular file"
     try:
         data = json.loads(export.read_text())
-    except (OSError, ValueError) as e:
-        return f"{export} is not valid JSON: {e}"
+    except Exception as e:  # incl. RecursionError from deep nesting
+        return f"{export} is not valid JSON: {type(e).__name__}"
     if not isinstance(data, dict):
         return f"{export} is not a JSON object"
     if not _is_regular_file(report) or report.lstat().st_size == 0:
@@ -99,6 +99,14 @@ def _read_run(output_path: Path, report_name: str) -> dict | str:
 
 
 def aiperf_run_problem(output_path: Path, report_name: str) -> str | None:
+    """Total wrapper: never raises; an unexpected exception becomes a problem string."""
+    try:
+        return _aiperf_run_problem(output_path, report_name)
+    except Exception as e:
+        return f"export validation error: {type(e).__name__}"
+
+
+def _aiperf_run_problem(output_path: Path, report_name: str) -> str | None:
     """
     Return why output_path does not hold a complete, error-free aiperf run, or None when it does.
 
@@ -112,6 +120,10 @@ def aiperf_run_problem(output_path: Path, report_name: str) -> str | None:
         return data
     export = output_path / AIPERF_ARTIFACTS_DIR / AIPERF_JSON
     requests = _avg(data.get("request_count"))
+    raw = data.get("request_count")
+    raw_avg = raw.get("avg") if isinstance(raw, dict) else None
+    if requests is None and isinstance(raw_avg, (int, float)) and not isinstance(raw_avg, bool):
+        return f"{export} has a malformed request_count (non-finite or out of range)"
     if requests is None or requests <= 0:
         return f"{export} has no successful requests (request_count={data.get('request_count')!r})"
     if "error_request_count" in data:  # omitted by aiperf when there were no errors

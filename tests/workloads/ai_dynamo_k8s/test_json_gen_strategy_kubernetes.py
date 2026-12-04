@@ -21,6 +21,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -266,7 +267,7 @@ def test_was_run_successful_has_no_csv_fallback(base_tr: TestRun) -> None:
         ({"request_count": 5}, "no successful requests"),
         ({"request_count": {"avg": True}}, "no successful requests"),
         ({"request_count": {"avg": "5"}}, "no successful requests"),
-        ({"request_count": {"avg": float("inf")}}, "no successful requests"),
+        ({"request_count": {"avg": float("inf")}}, "malformed request_count"),
         ({"request_count": {"avg": 0}}, "no successful requests"),
         ({**GOOD, "error_request_count": None}, "malformed"),
         ({**GOOD, "error_request_count": 0}, "malformed"),
@@ -278,7 +279,7 @@ def test_was_run_successful_has_no_csv_fallback(base_tr: TestRun) -> None:
         ({**GOOD, "error_summary": None}, "failed requests"),
         ({**GOOD, "error_summary": [{"count": 1}]}, "failed requests"),
         ({**GOOD, "error_summary": "boom"}, "failed requests"),
-        ({"request_count": {"avg": 10**310}}, "no successful requests"),
+        ({"request_count": {"avg": 10**310}}, "malformed request_count"),
         ({**GOOD, "error_request_count": {"avg": 10**310}}, "malformed"),
     ],
 )
@@ -286,6 +287,26 @@ def test_aiperf_run_problem_export_content(tmp_path: Path, data: dict | str, pro
     write_run(tmp_path, data)
     found = aiperf_run_problem(tmp_path, "aiperf_report.csv")
     assert found is None if problem is None else (found is not None and problem in found)
+
+
+def test_aiperf_run_problem_deeply_nested_export_is_a_problem(tmp_path: Path) -> None:
+    write_run(tmp_path, GOOD)
+    (tmp_path / "aiperf_artifacts" / "profile_export_aiperf.json").write_text("[" * 10000 + "]" * 10000)
+    found = aiperf_run_problem(tmp_path, "aiperf_report.csv")
+    assert found is not None
+
+
+def test_aiperf_run_problem_recursion_error_is_a_problem(tmp_path: Path) -> None:
+    write_run(tmp_path, GOOD)
+    with patch("json.loads", side_effect=RecursionError):
+        found = aiperf_run_problem(tmp_path, "aiperf_report.csv")
+    assert found is not None and "not valid JSON" in found
+
+
+def test_aiperf_run_problem_is_total(tmp_path: Path) -> None:
+    write_run(tmp_path, GOOD)
+    with patch("cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s._avg", side_effect=KeyError("x")):
+        assert aiperf_run_problem(tmp_path, "aiperf_report.csv") == "export validation error: KeyError"
 
 
 def _artifacts_symlink(out: Path) -> None:

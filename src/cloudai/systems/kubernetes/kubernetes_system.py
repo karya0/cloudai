@@ -545,11 +545,12 @@ class KubernetesSystem(System):
                 exec_cmd("/bin/sh", "-c", f"mkdir -p /tmp/cloudai && mkdir {results_path}"),
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=60,
                 check=True,
             )
-            subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, timeout=120, check=True)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+            subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, errors="replace", timeout=120, check=True)
+        except Exception as e:
             # Not raised: the caller stores pod logs and the missing marker fails the run.
             logging.error(f"Cannot prepare the aiperf container '{container}' in pod '{frontend_pod}': {e}")
             logging.error(f"stderr: {getattr(e, 'stderr', None)}")
@@ -598,7 +599,9 @@ class KubernetesSystem(System):
         output_path = job.test_run.output_path
         run_ok = False
         try:
-            result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=aiperf.timeout)
+            result = subprocess.run(
+                kubectl_exec_cmd, capture_output=True, text=True, errors="replace", timeout=aiperf.timeout
+            )
             with (output_path / AIPERF_LOG).open("w") as f:
                 f.write(result.stdout)
                 if result.stderr:
@@ -617,7 +620,9 @@ class KubernetesSystem(System):
                 f"stderr: {stderr[-1000:]}"
             )
             try:
-                kill = subprocess.run(exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, timeout=30)
+                kill = subprocess.run(
+                    exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, errors="replace", timeout=30
+                )
                 # 0: signalled; 1: nothing matched or nothing could be signalled; else pkill failed.
                 logging.error(
                     f"pkill -f aiperf in pod '{frontend_pod}' exited with code {kill.returncode}"
@@ -638,8 +643,8 @@ class KubernetesSystem(System):
         cmd = self.kubectl_cmd("cp", "-c", aiperf.container, pod_results_path, str(job.test_run.output_path))
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
-        except OSError as e:
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        except Exception as e:
             logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
             return
         if result.returncode != 0:
@@ -843,9 +848,9 @@ class KubernetesSystem(System):
         logging.debug(f"Deleting DynamoGraphDeployment '{job_name}'")
         cmd = self.kubectl_cmd("delete", "dgd", job_name, "-n", self.default_namespace)
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
-        except OSError as e:
-            logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        except Exception as e:
+            logging.error(f"Error deleting DynamoGraphDeployment with command: {' '.join(cmd)}: {e}")
             return
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")

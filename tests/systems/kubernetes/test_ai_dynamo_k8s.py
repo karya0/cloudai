@@ -544,8 +544,11 @@ class TestGraphScopedPods:
             ({"request_count": {"avg": 0}}, "no successful requests"),
             ({"request_throughput": {"avg": 1}}, "no successful requests"),
             ({"request_count": {"avg": 5}, "error_summary": [{"count": 1}]}, "failed requests"),
-            ({"request_count": {"avg": float("nan")}}, "no successful requests"),
-            ({"request_count": {"avg": float("inf")}, "error_request_count": {"avg": float("nan")}}, "no successful"),
+            ({"request_count": {"avg": float("nan")}}, "malformed request_count"),
+            (
+                {"request_count": {"avg": float("inf")}, "error_request_count": {"avg": float("nan")}},
+                "malformed request_count",
+            ),
             ({"request_count": {"avg": 5}, "error_request_count": {"avg": "49"}}, "malformed error_request_count"),
             ({"request_count": {"avg": 5}, "error_request_count": None}, "malformed error_request_count"),
             ({"request_count": {"avg": 5}, "error_request_count": {"avg": -1}}, "malformed error_request_count"),
@@ -679,6 +682,15 @@ class TestGraphScopedPods:
             patch("subprocess.run", side_effect=FileNotFoundError("kubectl")),
             caplog.at_level("ERROR"),
         ):
+            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+        assert "Error copying results" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
+
+    def test_aiperf_copy_back_decode_error_logs_and_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        err = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        with patch("subprocess.run", side_effect=err), caplog.at_level("ERROR"):
             k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
         assert "Error copying results" in caplog.text
         assert not os.path.lexists(marker_of(owned_job))
