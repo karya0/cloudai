@@ -29,17 +29,33 @@ router_mode = "kv"
   decode = 1
   prefill = 1
 
-  [cmd_args.genai_perf]
-  cmd = "genai-perf profile"
-  extra-args = "--streaming --verbose -- -v --async"
+  # aiperf runs in a container named "aiperf" in the Frontend pod, which the DGD template must declare,
+  # for example (Frontend component, podTemplate.spec.containers, next to "main"):
+  #
+  #   - name: aiperf
+  #     image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly@sha256:<digest>
+  #     command: [sleep, infinity]
+  #     env:
+  #     - name: HOME
+  #       value: /tmp
+  #     - name: HF_HOME
+  #       value: <dir holding the cached tokenizer>  # HF_HUB_OFFLINE=1 needs it pre-populated
+  #     - name: HF_HUB_OFFLINE
+  #       value: "1"
+  #     resources:
+  #       limits:
+  #         memory: 4Gi
+  #
+  # The wrapper (dynamo_mocker/aiperf.sh) sets --endpoint-type chat and --streaming itself.
+  [cmd_args.aiperf]
+  container = "aiperf"
 
-    [cmd_args.genai_perf.args]
-    endpoint-type = "chat"
+    [cmd_args.aiperf.args]
+    tokenizer-revision = "main"
     output-tokens-mean = 500
     output-tokens-stddev = 0
     random-seed = 123
     request-count = 50
     synthetic-input-tokens-mean = 300
-    synthetic-input-tokens-stddev = 0
     warmup-request-count = 5
     concurrency = 2

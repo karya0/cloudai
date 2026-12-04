@@ -16,6 +16,7 @@
 
 
 import copy
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -176,8 +177,41 @@ def test_was_run_successful(base_tr: TestRun) -> None:
     assert not tdef.was_run_successful(base_tr).is_successful
     (base_tr.output_path / tdef.success_marker).touch()
     assert not tdef.was_run_successful(base_tr).is_successful
-    (base_tr.output_path / tdef.cmd_args.genai_perf.report_name).touch()
+    (base_tr.output_path / tdef.cmd_args.aiperf.report_name).touch()
     assert tdef.was_run_successful(base_tr).is_successful
+
+
+def test_was_run_successful_reads_aiperf_json(base_tr: TestRun) -> None:
+    tdef = make_tdef()
+    base_tr.test = tdef
+    artifacts = base_tr.output_path / "aiperf_artifacts"
+    artifacts.mkdir(parents=True)
+    (base_tr.output_path / tdef.success_marker).touch()
+    (artifacts / "profile_export_aiperf.json").write_text("{}")
+    assert not tdef.was_run_successful(base_tr).is_successful
+    (artifacts / "profile_export_aiperf.json").write_text(json.dumps({"request_count": {"avg": 50}}))
+    assert tdef.was_run_successful(base_tr).is_successful
+
+
+def test_was_run_successful_falls_back_to_aiperf_csv(base_tr: TestRun) -> None:
+    tdef = make_tdef()
+    base_tr.test = tdef
+    artifacts = base_tr.output_path / "aiperf_artifacts"
+    artifacts.mkdir(parents=True)
+    (base_tr.output_path / tdef.success_marker).touch()
+    (artifacts / "profile_export_aiperf.csv").touch()
+    assert tdef.was_run_successful(base_tr).is_successful
+
+
+def test_aiperf_model_defaults_and_installables() -> None:
+    tdef = make_tdef(aiperf={"report-name": "r.csv", "args": {"concurrency": 2}})
+    aiperf = tdef.cmd_args.aiperf
+    assert (aiperf.cmd, aiperf.container, aiperf.report_name) == ("aiperf profile", "aiperf", "r.csv")
+    assert aiperf.args == {"concurrency": 2}
+    assert aiperf.script.src.parts[-2:] == ("dynamo_mocker", "aiperf.sh")
+    assert aiperf.script in tdef.installables
+    with pytest.raises(ValueError):
+        make_tdef(genai_perf={})
 
 
 def test_null_labels_in_template_metadata_are_treated_as_empty(

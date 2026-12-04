@@ -17,14 +17,33 @@
 
 import re
 from pathlib import Path
+from typing import Any
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cloudai.core import Installable, JobStatusResult, TestRun
+from cloudai.core import File, Installable, JobStatusResult, TestRun
 from cloudai.models.workload import CmdArgs, TestDefinition
-from cloudai.workloads.ai_dynamo import GenAIPerf
+from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR, AIDynamoTestDefinition
 
 DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+AIPERF_JSON = "profile_export_aiperf.json"
+AIPERF_CSV = "profile_export_aiperf.csv"
+
+
+class AIDynamoK8sAIPerf(BaseModel):
+    """aiperf client run by kubectl exec in a sidecar container of the frontend pod."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    cmd: str = Field(default="aiperf profile", description="aiperf launch command inside the container.")
+    report_name: str = Field(default="aiperf_report.csv", alias="report-name")
+    container: str = Field(default="aiperf", description="Frontend pod container that runs aiperf.")
+    args: dict[str, Any] = Field(default_factory=dict, description="Flags passed to 'aiperf profile' as --key value.")
+    script: File = File(Path(__file__).parent.parent / "dynamo_mocker/aiperf.sh")
+
+    @property
+    def installables(self) -> list[Installable]:
+        return [self.script]
 
 
 class AIDynamoK8sCmdArgs(CmdArgs):
@@ -41,7 +60,7 @@ class AIDynamoK8sCmdArgs(CmdArgs):
     extra_env: dict[str, str] = Field(default_factory=dict, description="Env set on every 'main' container.")
     port: int = Field(default=8000, description="Dynamo frontend HTTP port inside the frontend pod.")
     endpoint: str = "v1/chat/completions"
-    genai_perf: GenAIPerf = Field(default_factory=GenAIPerf)
+    aiperf: AIDynamoK8sAIPerf = Field(default_factory=AIDynamoK8sAIPerf)
 
     @field_validator("dgd_name")
     @classmethod
@@ -66,13 +85,16 @@ class AIDynamoK8sTestDefinition(TestDefinition):
 
     @property
     def installables(self) -> list[Installable]:
-        return [*self.cmd_args.genai_perf.installables, *super().installables]
+        return [*self.cmd_args.aiperf.installables, *super().installables]
 
     def was_run_successful(self, tr: TestRun) -> JobStatusResult:
         success_marker = tr.output_path / self.success_marker
         if not success_marker.exists():
             return JobStatusResult(False, error_message=f"Success marker file not found: {success_marker.absolute()}")
-        report = tr.output_path / self.cmd_args.genai_perf.report_name
-        if not report.exists():
-            return JobStatusResult(False, error_message=f"genai-perf report not found: {report.absolute()}")
-        return JobStatusResult(True)
+        artifacts = tr.output_path / AIPERF_ARTIFACTS_DIR
+        if AIDynamoTestDefinition.parse_aiperf_json(artifacts / AIPERF_JSON) is not None:
+            return JobStatusResult(True)
+        for csv_file in (artifacts / AIPERF_CSV, tr.output_path / self.cmd_args.aiperf.report_name):
+            if csv_file.is_file():
+                return JobStatusResult(True)
+        return JobStatusResult(False, error_message=f"aiperf results not found under {tr.output_path.absolute()}")

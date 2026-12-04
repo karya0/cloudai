@@ -388,17 +388,10 @@ class KubernetesSystem(System):
 
     def _run_genai_perf(self, job: KubernetesJob) -> None:
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIDynamoTestDefinition
-        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
-        tdef = job.test_run.test
-        if isinstance(tdef, AIDynamoK8sTestDefinition):
-            model, port, endpoint = tdef.cmd_args.model, tdef.cmd_args.port, tdef.cmd_args.endpoint
-        elif isinstance(tdef, AIDynamoTestDefinition):
-            model, port, endpoint = tdef.cmd_args.dynamo.model, tdef.cmd_args.dynamo.port, tdef.cmd_args.dynamo.endpoint
-        else:
-            raise TypeError(
-                "Test definition must be an instance of AIDynamoTestDefinition or AIDynamoK8sTestDefinition"
-            )
+        if not isinstance(job.test_run.test, AIDynamoTestDefinition):
+            raise TypeError("Test definition must be an instance of AIDynamoTestDefinition")
+        tdef = cast(AIDynamoTestDefinition, job.test_run.test)
 
         genai_perf_results_path = "/tmp/cloudai/genai-perf"
         frontend_pod = self._get_dynamo_pod_by_role(role="frontend", selector=self._owned_pod_selector(job))
@@ -451,13 +444,13 @@ class KubernetesSystem(System):
             "--gpus-per-node",
             str(self.gpus_per_node),
             "--model",
-            model,
+            tdef.cmd_args.dynamo.model,
             "--url",
             "http://localhost",
             "--port",
-            str(port),
+            str(tdef.cmd_args.dynamo.port),
             "--endpoint",
-            endpoint,
+            tdef.cmd_args.dynamo.endpoint,
             *genai_perf_config,
             "--",
             *genai_perf_cmd_parts,
@@ -480,10 +473,9 @@ class KubernetesSystem(System):
 
     def _copy_genai_perf_results(self, job: KubernetesJob, frontend_pod: str, genai_perf_results_path: str) -> None:
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIDynamoTestDefinition
-        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
-        tdef = job.test_run.test
-        assert isinstance(tdef, (AIDynamoTestDefinition, AIDynamoK8sTestDefinition))
+        tdef = cast(AIDynamoTestDefinition, job.test_run.test)
+        assert isinstance(tdef, AIDynamoTestDefinition)
         cmd = self.kubectl_cmd(
             "cp",
             f"{self.default_namespace}/{frontend_pod}:{genai_perf_results_path}",
@@ -498,6 +490,89 @@ class KubernetesSystem(System):
         report_path = job.test_run.output_path / tdef.cmd_args.genai_perf.report_name
         if not report_path.exists():
             logging.error(f"Genai-perf report not found at {report_path}")
+            return
+
+        (job.test_run.output_path / tdef.success_marker).touch()
+        logging.debug(f"Success marker touched at {job.test_run.output_path / tdef.success_marker}")
+
+    def _run_aiperf(self, job: KubernetesJob) -> None:
+        """Run aiperf in the frontend pod's aiperf container and copy its results to the output dir."""
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        tdef = job.test_run.test
+        if not isinstance(tdef, AIDynamoK8sTestDefinition):
+            raise TypeError("Test definition must be an instance of AIDynamoK8sTestDefinition")
+        aiperf = tdef.cmd_args.aiperf
+        container = aiperf.container
+        results_path = "/tmp/cloudai/aiperf"
+        pod_wrapper_path = "/tmp/cloudai/aiperf.sh"
+        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", selector=self._owned_pod_selector(job))
+        pod_ref = f"{self.default_namespace}/{frontend_pod}"
+
+        def exec_cmd(*cmd: str) -> list[str]:
+            return self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "-c", container, "--", *cmd)
+
+        subprocess.run(exec_cmd("mkdir", "-p", results_path), capture_output=True, text=True, timeout=60, check=True)
+        cp_wrapper_cmd = self.kubectl_cmd(
+            "cp", "-c", container, str(aiperf.script.installed_path), f"{pod_ref}:{pod_wrapper_path}"
+        )
+        subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, check=True)
+
+        # The wrapper appends 'profile' to --cmd and adds --url, --endpoint-type chat, --streaming, --artifact-dir.
+        cmd = aiperf.cmd.split()
+        if cmd and cmd[-1] == "profile":
+            cmd = cmd[:-1]
+        profile_args: list[str] = []
+        for k, v in aiperf.args.items():
+            if v is True:
+                profile_args.append(f"--{k}")
+            elif v is not None and v is not False:
+                profile_args.extend([f"--{k}", str(v)])
+        wrapper_cmd = [
+            "/bin/bash",
+            pod_wrapper_path,
+            "--result-dir",
+            results_path,
+            "--model",
+            tdef.cmd_args.model,
+            "--port",
+            str(tdef.cmd_args.port),
+            "--report-name",
+            aiperf.report_name,
+            *(["--cmd", " ".join(cmd)] if cmd else []),
+            "--",
+            *profile_args,
+        ]
+        kubectl_exec_cmd = exec_cmd(*wrapper_cmd)
+        logging.debug(f"Executing aiperf in pod={frontend_pod} container={container} cmd={kubectl_exec_cmd}")
+        try:
+            result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10)
+            logging.debug(f"aiperf exited with code {result.returncode}")
+            with (job.test_run.output_path / "aiperf.log").open("w") as f:
+                f.write(result.stdout)
+                if result.stderr:
+                    f.write("\nSTDERR:\n")
+                    f.write(result.stderr)
+        except Exception as e:
+            logging.debug(f"Error executing aiperf command in pod '{frontend_pod}': {e}")
+
+        self._copy_aiperf_results(job, f"{pod_ref}:{results_path}")
+
+    def _copy_aiperf_results(self, job: KubernetesJob, pod_results_path: str) -> None:
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        tdef = cast(AIDynamoK8sTestDefinition, job.test_run.test)
+        aiperf = tdef.cmd_args.aiperf
+        cmd = self.kubectl_cmd("cp", "-c", aiperf.container, pod_results_path, str(job.test_run.output_path))
+        logging.debug(f"Copying results with command: {' '.join(cmd)}")
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            logging.error(f"Error copying results with command: {' '.join(cmd)}: {result.stderr}")
+            return
+
+        report_path = job.test_run.output_path / aiperf.report_name
+        if not report_path.exists():
+            logging.error(f"aiperf report not found at {report_path}")
             return
 
         (job.test_run.output_path / tdef.success_marker).touch()
@@ -535,7 +610,8 @@ class KubernetesSystem(System):
             return False
 
         conditions: list | None = None
-        if self._owned_dgd_name(job) is not None:
+        owned = self._owned_dgd_name(job) is not None
+        if owned:
             # The graph's own Ready condition must hold too: a Ready frontend alone is not a ready graph.
             conditions = self._dgd_conditions(job)
             ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
@@ -544,15 +620,22 @@ class KubernetesSystem(System):
             ready = self.are_vllm_pods_ready(job)
 
         if ready:
-            self._run_genai_perf(job)
+            if owned:
+                self._run_aiperf(job)
+            else:
+                self._run_genai_perf(job)
             self._genai_perf_completed = True
 
             selector = self._owned_pod_selector(job)
+            # An owned graph's frontend pod also carries the aiperf container; read the 'main' container's log.
+            log_kwargs = {"container": "main"} if owned else {}
             for pod_role in {"decode", "prefill", "frontend"}:
                 try:
                     pod_name = self._get_dynamo_pod_by_role(pod_role, selector=selector)
                     logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
-                    logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
+                    logs = self.core_v1.read_namespaced_pod_log(
+                        name=pod_name, namespace=self.default_namespace, **log_kwargs
+                    )
                     with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
                         f.write(logs)
                 except Exception as e:

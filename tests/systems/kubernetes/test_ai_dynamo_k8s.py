@@ -412,19 +412,79 @@ class TestGraphScopedPods:
         assert mock_get.call_args.kwargs["version"] == "v1beta1"
         assert mock_get.call_args.kwargs["name"] == "my-graph"
 
-    def test_genai_perf_uses_owned_args_and_scoped_frontend(
+    def test_aiperf_uses_owned_args_and_scoped_frontend(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
     ) -> None:
         with (
             patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe") as mock_role,
-            patch.object(KubernetesSystem, "_copy_genai_perf_results"),
             patch("subprocess.run", return_value=Mock(stdout="", stderr="", returncode=0)) as mock_run,
         ):
-            k8s_system._run_genai_perf(owned_job)
+            k8s_system._run_aiperf(owned_job)
         mock_role.assert_called_once_with(role="frontend", selector=SELECTOR)
-        wrapper = mock_run.call_args_list[-1].args[0]
+        wrapper = mock_run.call_args_list[2].args[0]
         assert wrapper[wrapper.index("--model") + 1] == "Org/Model"
         assert wrapper[wrapper.index("--port") + 1] == "8000"
+
+    def test_aiperf_targets_the_aiperf_container(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        tdef = cast(AIDynamoK8sTestDefinition, owned_job.test_run.test)
+        tdef.cmd_args.aiperf.args = {"concurrency": 2, "tokenizer-revision": "abc", "verbose": True, "off": False}
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", return_value=Mock(stdout="", stderr="", returncode=0)) as mock_run,
+        ):
+            k8s_system._run_aiperf(owned_job)
+        mkdir, cp_in, run, cp_out = (c.args[0] for c in mock_run.call_args_list)
+        assert mkdir == [
+            "kubectl",
+            "exec",
+            "-n",
+            "test-namespace",
+            "fe",
+            "-c",
+            "aiperf",
+            "--",
+            "mkdir",
+            "-p",
+            "/tmp/cloudai/aiperf",
+        ]
+        assert cp_in == [
+            "kubectl",
+            "cp",
+            "-c",
+            "aiperf",
+            str(tdef.cmd_args.aiperf.script.installed_path),
+            "test-namespace/fe:/tmp/cloudai/aiperf.sh",
+        ]
+        assert run[: run.index("--") + 1] == ["kubectl", "exec", "-n", "test-namespace", "fe", "-c", "aiperf", "--"]
+        wrapper = run[run.index("--") + 1 :]
+        assert wrapper[:4] == ["/bin/bash", "/tmp/cloudai/aiperf.sh", "--result-dir", "/tmp/cloudai/aiperf"]
+        assert wrapper[wrapper.index("--cmd") + 1] == "aiperf"
+        assert wrapper[wrapper.index("--report-name") + 1] == "aiperf_report.csv"
+        assert wrapper[wrapper.index("--") + 1 :] == ["--concurrency", "2", "--tokenizer-revision", "abc", "--verbose"]
+        assert cp_out == [
+            "kubectl",
+            "cp",
+            "-c",
+            "aiperf",
+            "test-namespace/fe:/tmp/cloudai/aiperf",
+            str(owned_job.test_run.output_path),
+        ]
+
+    def test_aiperf_marks_success_only_with_report(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        tdef = cast(AIDynamoK8sTestDefinition, owned_job.test_run.test)
+        marker = owned_job.test_run.output_path / tdef.success_marker
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", return_value=Mock(stdout="", stderr="", returncode=0)),
+        ):
+            k8s_system._run_aiperf(owned_job)
+            assert not marker.exists()
+            (owned_job.test_run.output_path / tdef.cmd_args.aiperf.report_name).touch()
+            k8s_system._run_aiperf(owned_job)
+        assert marker.exists()
+        assert (owned_job.test_run.output_path / "aiperf.log").exists()
 
 
 class TestKubeContext:
@@ -648,12 +708,45 @@ class TestRunIdSelection:
         deployment = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         with (
             patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
-            patch.object(KubernetesSystem, "_run_genai_perf"),
+            patch.object(KubernetesSystem, "_run_aiperf"),
             patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", side_effect=RuntimeError("x")) as mock_role,
             patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
         ):
             k8s_system._is_dynamo_graph_deployment_running(owned_job)
         assert all(c.kwargs["selector"] == SELECTOR for c in mock_role.call_args_list)
+
+    def test_owned_log_read_uses_main_container(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        deployment = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        with (
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+            patch.object(KubernetesSystem, "_run_aiperf"),
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="pod"),
+            patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
+            patch.object(k8s_system.core_v1, "read_namespaced_pod_log", return_value="log") as mock_log,
+        ):
+            k8s_system._is_dynamo_graph_deployment_running(owned_job)
+        assert mock_log.call_count == 3
+        assert all(
+            c.kwargs == {"name": "pod", "namespace": "test-namespace", "container": "main"}
+            for c in mock_log.call_args_list
+        )
+        assert (owned_job.test_run.output_path / "frontend_pod.log").read_text() == "log"
+
+    def test_legacy_job_keeps_genai_perf_and_default_container(
+        self, k8s_system: KubernetesSystem, legacy_job: KubernetesJob
+    ) -> None:
+        legacy_job.test_run.output_path.mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+            patch.object(KubernetesSystem, "_run_genai_perf") as mock_genai,
+            patch.object(KubernetesSystem, "_run_aiperf") as mock_aiperf,
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="pod"),
+            patch.object(k8s_system.core_v1, "read_namespaced_pod_log", return_value="log") as mock_log,
+        ):
+            k8s_system._is_dynamo_graph_deployment_running(legacy_job)
+        mock_genai.assert_called_once_with(legacy_job)
+        mock_aiperf.assert_not_called()
+        assert all("container" not in c.kwargs for c in mock_log.call_args_list)
 
 
 class TestOwnedReadiness:
@@ -661,7 +754,7 @@ class TestOwnedReadiness:
         deployment = {"status": {"conditions": [{"type": "Ready", "status": "False"}]}}
         with (
             patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
-            patch.object(KubernetesSystem, "_run_genai_perf") as mock_perf,
+            patch.object(KubernetesSystem, "_run_aiperf") as mock_perf,
             patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
         ):
             assert k8s_system._is_dynamo_graph_deployment_running(owned_job)
@@ -671,7 +764,7 @@ class TestOwnedReadiness:
         deployment = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
         with (
             patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
-            patch.object(KubernetesSystem, "_run_genai_perf") as mock_perf,
+            patch.object(KubernetesSystem, "_run_aiperf") as mock_perf,
             patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", side_effect=RuntimeError("x")),
             patch.object(k8s_system.custom_objects_api, "get_namespaced_custom_object", return_value=deployment),
         ):
