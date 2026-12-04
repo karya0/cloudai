@@ -71,6 +71,7 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
                 component["replicas"] = args.replicas[component["name"]]
             if component.get("type") == "frontend":
                 frontends += 1
+                self._require_aiperf_container(component, args.aiperf.container)
                 if args.router_mode is not None:
                     self._set_env(main, "DYN_ROUTER_MODE", args.router_mode)
             for name, value in args.extra_env.items():
@@ -88,6 +89,15 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
             if container.get("name") == self.MAIN_CONTAINER:
                 return container
         raise ValueError(f"Component '{component.get('name')}' has no '{self.MAIN_CONTAINER}' container")
+
+    @staticmethod
+    def _require_aiperf_container(component: dict[str, Any], name: str) -> None:
+        containers = component["podTemplate"].get("spec", {}).get("containers", [])
+        if name not in {c.get("name") for c in containers}:
+            raise ValueError(
+                f"Frontend component '{component.get('name')}' has no '{name}' container for aiperf; "
+                "add it to the DGD template (see the aiperf comment in the test TOML) or set cmd_args.aiperf.container"
+            )
 
     @staticmethod
     def _replace_model(container: dict[str, Any], model: str) -> bool:

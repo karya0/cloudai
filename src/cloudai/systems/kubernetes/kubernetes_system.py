@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -497,6 +498,7 @@ class KubernetesSystem(System):
 
     def _run_aiperf(self, job: KubernetesJob) -> None:
         """Run aiperf in the frontend pod's aiperf container and copy its results to the output dir."""
+        from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
         tdef = job.test_run.test
@@ -512,11 +514,28 @@ class KubernetesSystem(System):
         def exec_cmd(*cmd: str) -> list[str]:
             return self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "-c", container, "--", *cmd)
 
-        subprocess.run(exec_cmd("mkdir", "-p", results_path), capture_output=True, text=True, timeout=60, check=True)
+        # Start clean: a stale remote or local result must never pass for this run's.
+        output_path = job.test_run.output_path
+        shutil.rmtree(output_path / AIPERF_ARTIFACTS_DIR, ignore_errors=True)
+        (output_path / aiperf.report_name).unlink(missing_ok=True)
+        (output_path / tdef.success_marker).unlink(missing_ok=True)
         cp_wrapper_cmd = self.kubectl_cmd(
             "cp", "-c", container, str(aiperf.script.installed_path), f"{pod_ref}:{pod_wrapper_path}"
         )
-        subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, check=True)
+        try:
+            subprocess.run(
+                exec_cmd("/bin/sh", "-c", f"rm -rf {results_path} && mkdir -p {results_path}"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+            subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, timeout=120, check=True)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            # Not raised: the caller stores pod logs and the missing marker fails the run.
+            logging.error(f"Cannot prepare the aiperf container '{container}' in pod '{frontend_pod}': {e}")
+            logging.error(f"stderr: {getattr(e, 'stderr', None)}")
+            return
 
         # The wrapper appends 'profile' to --cmd and adds --url, --endpoint-type chat, --streaming, --artifact-dir.
         cmd = aiperf.cmd.split()
@@ -545,21 +564,47 @@ class KubernetesSystem(System):
         ]
         kubectl_exec_cmd = exec_cmd(*wrapper_cmd)
         logging.debug(f"Executing aiperf in pod={frontend_pod} container={container} cmd={kubectl_exec_cmd}")
+        run_ok = self._exec_aiperf(job, frontend_pod, kubectl_exec_cmd, exec_cmd)
+
+        # Best effort, also after a failed run, for forensics; only a clean exit can earn the marker.
+        self._copy_aiperf_results(job, f"{pod_ref}:{results_path}", run_ok)
+
+    def _exec_aiperf(
+        self, job: KubernetesJob, frontend_pod: str, kubectl_exec_cmd: list[str], exec_cmd: Callable[..., list[str]]
+    ) -> bool:
+        """Run the aiperf wrapper; log any failure at ERROR and return whether it exited cleanly."""
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        aiperf = cast(AIDynamoK8sTestDefinition, job.test_run.test).cmd_args.aiperf
+        output_path = job.test_run.output_path
+        run_ok = False
         try:
-            result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10)
-            logging.debug(f"aiperf exited with code {result.returncode}")
-            with (job.test_run.output_path / "aiperf.log").open("w") as f:
+            result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=aiperf.timeout)
+            with (output_path / "aiperf.log").open("w") as f:
                 f.write(result.stdout)
                 if result.stderr:
                     f.write("\nSTDERR:\n")
                     f.write(result.stderr)
+            run_ok = result.returncode == 0
+            if not run_ok:
+                logging.error(
+                    f"aiperf exited with code {result.returncode} in pod '{frontend_pod}': "
+                    f"{(result.stderr or '')[-1000:]}"
+                )
+        except subprocess.TimeoutExpired:
+            logging.error(f"aiperf timed out after {aiperf.timeout}s in pod '{frontend_pod}'; killing it")
+            try:
+                subprocess.run(exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, timeout=30)
+            except Exception as e:
+                logging.warning(f"Could not kill aiperf in pod '{frontend_pod}': {e}")
         except Exception as e:
-            logging.debug(f"Error executing aiperf command in pod '{frontend_pod}': {e}")
+            logging.error(f"Error executing aiperf command in pod '{frontend_pod}': {e}")
+        return run_ok
 
-        self._copy_aiperf_results(job, f"{pod_ref}:{results_path}")
-
-    def _copy_aiperf_results(self, job: KubernetesJob, pod_results_path: str) -> None:
+    def _copy_aiperf_results(self, job: KubernetesJob, pod_results_path: str, run_ok: bool = True) -> None:
+        from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIPERF_JSON, aiperf_export_problem
 
         tdef = cast(AIDynamoK8sTestDefinition, job.test_run.test)
         aiperf = tdef.cmd_args.aiperf
@@ -570,9 +615,12 @@ class KubernetesSystem(System):
             logging.error(f"Error copying results with command: {' '.join(cmd)}: {result.stderr}")
             return
 
-        report_path = job.test_run.output_path / aiperf.report_name
-        if not report_path.exists():
-            logging.error(f"aiperf report not found at {report_path}")
+        if not run_ok:
+            logging.error("aiperf run failed; results copied for inspection only, no success marker")
+            return
+        problem = aiperf_export_problem(job.test_run.output_path / AIPERF_ARTIFACTS_DIR / AIPERF_JSON)
+        if problem:
+            logging.error(f"aiperf run not marked successful: {problem}")
             return
 
         (job.test_run.output_path / tdef.success_marker).touch()

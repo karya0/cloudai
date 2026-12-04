@@ -32,7 +32,7 @@ from cloudai.workloads.ai_dynamo_k8s import (
     AIDynamoK8sTestDefinition,
 )
 
-TEMPLATE = Path("conf/experimental/ai_dynamo_k8s/dgd/vllm_disagg_router.yaml")
+TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
 
 
 def make_tdef(**overrides: Any) -> AIDynamoK8sTestDefinition:
@@ -170,48 +170,94 @@ def test_invalid_dgd_name_rejected(name: str) -> None:
         make_tdef(dgd_name=name)
 
 
-def test_was_run_successful(base_tr: TestRun) -> None:
+def write_export(tr: TestRun, data: dict | str) -> Path:
+    artifacts = tr.output_path / "aiperf_artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    path = artifacts / "profile_export_aiperf.json"
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    return path
+
+
+def test_was_run_successful_needs_marker_and_clean_json(base_tr: TestRun) -> None:
     tdef = make_tdef()
     base_tr.test = tdef
     base_tr.output_path.mkdir(parents=True, exist_ok=True)
-    assert not tdef.was_run_successful(base_tr).is_successful
+    write_export(base_tr, {"request_count": {"avg": 50}})
+    assert not tdef.was_run_successful(base_tr).is_successful, "no marker"
     (base_tr.output_path / tdef.success_marker).touch()
-    assert not tdef.was_run_successful(base_tr).is_successful
-    (base_tr.output_path / tdef.cmd_args.aiperf.report_name).touch()
     assert tdef.was_run_successful(base_tr).is_successful
+    write_export(base_tr, {"request_count": {"avg": 1}, "error_request_count": {"avg": 49}})
+    assert not tdef.was_run_successful(base_tr).is_successful
+    write_export(base_tr, "{}")
+    assert not tdef.was_run_successful(base_tr).is_successful
+    write_export(base_tr, "not json")
+    assert not tdef.was_run_successful(base_tr).is_successful
 
 
-def test_was_run_successful_reads_aiperf_json(base_tr: TestRun) -> None:
+def test_was_run_successful_csv_is_only_a_fallback(base_tr: TestRun) -> None:
     tdef = make_tdef()
     base_tr.test = tdef
     artifacts = base_tr.output_path / "aiperf_artifacts"
     artifacts.mkdir(parents=True)
     (base_tr.output_path / tdef.success_marker).touch()
-    (artifacts / "profile_export_aiperf.json").write_text("{}")
     assert not tdef.was_run_successful(base_tr).is_successful
-    (artifacts / "profile_export_aiperf.json").write_text(json.dumps({"request_count": {"avg": 50}}))
-    assert tdef.was_run_successful(base_tr).is_successful
-
-
-def test_was_run_successful_falls_back_to_aiperf_csv(base_tr: TestRun) -> None:
-    tdef = make_tdef()
-    base_tr.test = tdef
-    artifacts = base_tr.output_path / "aiperf_artifacts"
-    artifacts.mkdir(parents=True)
-    (base_tr.output_path / tdef.success_marker).touch()
     (artifacts / "profile_export_aiperf.csv").touch()
     assert tdef.was_run_successful(base_tr).is_successful
+    write_export(base_tr, {"request_count": {"avg": 0}})
+    assert not tdef.was_run_successful(base_tr).is_successful, "an invalid JSON beats the CSV"
 
 
 def test_aiperf_model_defaults_and_installables() -> None:
     tdef = make_tdef(aiperf={"report-name": "r.csv", "args": {"concurrency": 2}})
     aiperf = tdef.cmd_args.aiperf
     assert (aiperf.cmd, aiperf.container, aiperf.report_name) == ("aiperf profile", "aiperf", "r.csv")
+    assert aiperf.timeout == 600
     assert aiperf.args == {"concurrency": 2}
-    assert aiperf.script.src.parts[-2:] == ("dynamo_mocker", "aiperf.sh")
+    assert aiperf.script.src.parts[-2:] == ("ai_dynamo_k8s", "aiperf_k8s.sh")
+    assert aiperf.script.src.is_file()
     assert aiperf.script in tdef.installables
     with pytest.raises(ValueError):
         make_tdef(genai_perf={})
+
+
+def test_aiperf_timeout_is_configurable() -> None:
+    assert make_tdef(aiperf={"timeout": 30}).cmd_args.aiperf.timeout == 30
+    with pytest.raises(ValueError):
+        make_tdef(aiperf={"timeout": 0})
+
+
+def test_non_default_endpoint_is_rejected() -> None:
+    assert make_tdef(endpoint="v1/chat/completions").cmd_args.endpoint == "v1/chat/completions"
+    with pytest.raises(ValueError, match="hardcodes --endpoint-type chat"):
+        make_tdef(endpoint="v1/completions")
+
+
+@pytest.mark.parametrize("key", ["model", "url", "artifact-dir", "endpoint-type", "streaming", "no-server-metrics"])
+def test_args_duplicating_wrapper_flags_are_rejected(key: str) -> None:
+    with pytest.raises(ValueError, match="set by the wrapper"):
+        make_tdef(aiperf={"args": {key: "x"}})
+    with pytest.raises(ValueError, match="set by the wrapper"):
+        make_tdef(aiperf={"args": {key.replace("-", "_"): "x"}})
+
+
+def test_frontend_without_aiperf_container_fails_before_deploy(
+    k8s_system: KubernetesSystem, base_tr: TestRun, template: dict
+) -> None:
+    gen = json_gen_for(k8s_system, base_tr, make_tdef())
+    tdef = cast(AIDynamoK8sTestDefinition, gen.test_run.test)
+    frontend = components(template)["Frontend"]
+    frontend["podTemplate"]["spec"]["containers"] = [main_container(frontend)]
+    with pytest.raises(ValueError, match="no 'aiperf' container"):
+        gen.apply_overrides(template, tdef)
+
+
+def test_upstream_example_template_has_no_aiperf_container_and_is_rejected(
+    k8s_system: KubernetesSystem, base_tr: TestRun
+) -> None:
+    upstream = Path("conf/experimental/ai_dynamo_k8s/dgd/vllm_disagg_router.yaml")
+    gen = json_gen_for(k8s_system, base_tr, make_tdef(dgd_template=upstream))
+    with pytest.raises(ValueError, match="no 'aiperf' container"):
+        gen.gen_json()
 
 
 def test_null_labels_in_template_metadata_are_treated_as_empty(
