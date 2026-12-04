@@ -659,8 +659,17 @@ class KubernetesSystem(System):
             self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
             self.delete_job(k_job.name, k_job.kind)
             return
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        tdef = cast(AIDynamoK8sTestDefinition, k_job.test_run.test)
         try:
-            self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
+            self.store_logs_for_job(
+                k_job.name,
+                k_job.test_run.output_path,
+                selector=self._owned_pod_selector(k_job),
+                container="main",
+                extra_containers=[tdef.cmd_args.aiperf.container],
+            )
         finally:
             self.delete_owned_dgd(k_job)
 
@@ -1097,15 +1106,29 @@ class KubernetesSystem(System):
             logging.debug(f"Labeling node '{node}' with group '{name}'")
             self.core_v1.patch_node(node, body)
 
-    def store_logs_for_job(self, job_name: str, output_dir: Path) -> None:
+    def store_logs_for_job(
+        self,
+        job_name: str,
+        output_dir: Path,
+        selector: str | None = None,
+        container: str | None = None,
+        extra_containers: list[str] | None = None,
+    ) -> None:
         """
         Retrieve and store logs for all pods associated with a given job.
 
         Args:
             job_name (str): The name of the job.
             output_dir (Path): The directory where logs will be saved.
+            selector (str | None): Label selector to find the pods, instead of the kubeflow job-name label.
+            container (str | None): Container to read; required for multi-container pods.
+            extra_containers (list[str] | None): Further containers, stored best effort as <pod>_<container>.log.
         """
-        pod_names = self.get_pod_names_for_job(job_name)
+        if selector:
+            pods = self.core_v1.list_namespaced_pod(namespace=self.default_namespace, label_selector=selector)
+            pod_names = [p.metadata.name for p in pods.items]
+        else:
+            pod_names = self.get_pod_names_for_job(job_name)
         if not pod_names:
             logging.debug(f"No pods found for job '{job_name}'")
             return
@@ -1117,7 +1140,10 @@ class KubernetesSystem(System):
         with stdout_file_path.open("w") as stdout_file:
             for pod_name in pod_names:
                 try:
-                    logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
+                    log_kwargs = {"container": container} if container else {}
+                    logs = self.core_v1.read_namespaced_pod_log(
+                        name=pod_name, namespace=self.default_namespace, **log_kwargs
+                    )
 
                     log_file_path = output_dir / f"{pod_name}.txt"
                     with log_file_path.open("w") as log_file:
@@ -1128,6 +1154,15 @@ class KubernetesSystem(System):
 
                 except lazy.k8s.client.ApiException as e:
                     logging.debug(f"Error retrieving logs for pod '{pod_name}': {e}")
+
+                for extra in extra_containers or []:
+                    try:
+                        extra_logs = self.core_v1.read_namespaced_pod_log(
+                            name=pod_name, namespace=self.default_namespace, container=extra
+                        )
+                        (output_dir / f"{pod_name}_{extra}.log").write_text(extra_logs)
+                    except Exception as e:  # best effort: the pod may not have this container
+                        logging.debug(f"No '{extra}' logs for pod '{pod_name}': {e}")
 
         logging.debug(f"All logs concatenated and saved to '{stdout_file_path}'")
 

@@ -33,7 +33,7 @@ router_mode = "kv"
   # for example (Frontend component, podTemplate.spec.containers, next to "main"):
   #
   #   - name: aiperf
-  #     image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly@sha256:<digest>
+  #     image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly@sha256:aff1501485be046a574b4119a68049bb1622ec613b3560a6be40f0f94f1c52f1  # aiperf 0.13.0
   #     command: [sleep, infinity]
   #     env:
   #     - name: HOME
@@ -57,5 +57,6 @@ router_mode = "kv"
     random-seed = 123
     request-count = 50
     synthetic-input-tokens-mean = 300
+    synthetic-input-tokens-stddev = 0
     warmup-request-count = 5
     concurrency = 2

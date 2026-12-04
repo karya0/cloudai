@@ -801,3 +801,44 @@ class TestSubmitGuards:
         ):
             runner._submit_test(owned_tr)
         mock_create.assert_not_called()
+
+
+class TestStoreLogsForOwnedGraph:
+    def test_reads_main_container_and_stores_aiperf_log(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, tmp_path: Path
+    ) -> None:
+        pod = MagicMock()
+        pod.metadata.name = "frontend-0"
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [pod]
+        core.read_namespaced_pod_log.side_effect = lambda name, namespace, container: f"log-{container}"
+
+        with patch.object(KubernetesSystem, "core_v1", core):
+            k8s_system.store_logs_for_job(
+                "my-graph", tmp_path / "out", selector=SELECTOR, container="main", extra_containers=["aiperf"]
+            )
+
+        core.list_namespaced_pod.assert_called_once_with(
+            namespace=k8s_system.default_namespace, label_selector=SELECTOR
+        )
+        assert (tmp_path / "out" / "frontend-0.txt").read_text() == "log-main"
+        assert (tmp_path / "out" / "frontend-0_aiperf.log").read_text() == "log-aiperf"
+
+    def test_missing_aiperf_container_is_best_effort(self, k8s_system: KubernetesSystem, tmp_path: Path) -> None:
+        pod = MagicMock()
+        pod.metadata.name = "decode-0"
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [pod]
+
+        def read(name: str, namespace: str, container: str) -> str:
+            if container == "aiperf":
+                raise client.ApiException(status=400)
+            return "main-log"
+
+        core.read_namespaced_pod_log.side_effect = read
+        with patch.object(KubernetesSystem, "core_v1", core):
+            k8s_system.store_logs_for_job(
+                "g", tmp_path, selector=SELECTOR, container="main", extra_containers=["aiperf"]
+            )
+        assert (tmp_path / "decode-0.txt").read_text() == "main-log"
+        assert not (tmp_path / "decode-0_aiperf.log").exists()
