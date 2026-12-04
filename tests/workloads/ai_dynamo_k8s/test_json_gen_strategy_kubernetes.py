@@ -17,6 +17,8 @@
 
 import copy
 import json
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -31,6 +33,8 @@ from cloudai.workloads.ai_dynamo_k8s import (
     AIDynamoK8sJsonGenStrategy,
     AIDynamoK8sTestDefinition,
 )
+from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
+from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import aiperf_run_problem
 
 TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
 
@@ -170,6 +174,9 @@ def test_invalid_dgd_name_rejected(name: str) -> None:
         make_tdef(dgd_name=name)
 
 
+GOOD = {"request_count": {"unit": "requests", "avg": 50}}
+
+
 def write_export(tr: TestRun, data: dict | str) -> Path:
     artifacts = tr.output_path / "aiperf_artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -178,20 +185,45 @@ def write_export(tr: TestRun, data: dict | str) -> Path:
     return path
 
 
-def test_was_run_successful_needs_marker_and_clean_json(base_tr: TestRun) -> None:
+def write_run(out: Path, data: dict | str = GOOD, report: str = "aiperf_report.csv") -> None:
+    """A complete aiperf run as the copy-back leaves it: the export and the top-level report."""
+    artifacts = out / "aiperf_artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "profile_export_aiperf.json").write_text(data if isinstance(data, str) else json.dumps(data))
+    (out / report).write_text("Metric,avg\nRequest Count,50\n")
+
+
+def test_was_run_successful_needs_marker_and_clean_run(base_tr: TestRun) -> None:
     tdef = make_tdef()
     base_tr.test = tdef
-    base_tr.output_path.mkdir(parents=True, exist_ok=True)
-    write_export(base_tr, {"request_count": {"avg": 50}})
+    out = base_tr.output_path
+    write_run(out)
     assert not tdef.was_run_successful(base_tr).is_successful, "no marker"
-    (base_tr.output_path / tdef.success_marker).touch()
+    (out / "elsewhere.txt").touch()
+    (out / tdef.success_marker).symlink_to(out / "elsewhere.txt")
+    assert not tdef.was_run_successful(base_tr).is_successful, "a symlinked marker"
+    (out / tdef.success_marker).unlink()
+    (out / tdef.success_marker).touch()
     assert tdef.was_run_successful(base_tr).is_successful
     write_export(base_tr, {"request_count": {"avg": 1}, "error_request_count": {"avg": 49}})
     assert not tdef.was_run_successful(base_tr).is_successful
-    write_export(base_tr, "{}")
-    assert not tdef.was_run_successful(base_tr).is_successful
     write_export(base_tr, "not json")
     assert not tdef.was_run_successful(base_tr).is_successful
+
+
+@pytest.mark.parametrize("kind", ["file", "dangling symlink"])
+def test_was_run_successful_fails_after_a_refusal(base_tr: TestRun, kind: str) -> None:
+    tdef = make_tdef()
+    base_tr.test = tdef
+    out = base_tr.output_path
+    write_run(out)
+    (out / tdef.success_marker).touch()
+    if kind == "file":
+        (out / "aiperf-refused.txt").touch()
+    else:
+        (out / "aiperf-refused.txt").symlink_to(out / "missing")
+    result = tdef.was_run_successful(base_tr)
+    assert not result.is_successful and "refused" in result.error_message
 
 
 def test_was_run_successful_directory_at_json_path_is_not_absent(base_tr: TestRun) -> None:
@@ -210,17 +242,156 @@ def test_aiperf_args_reject_wrapper_flags_with_inline_value(key: str) -> None:
         make_tdef(aiperf={"args": {key: True}})
 
 
-def test_was_run_successful_csv_is_only_a_fallback(base_tr: TestRun) -> None:
+def test_was_run_successful_has_no_csv_fallback(base_tr: TestRun) -> None:
     tdef = make_tdef()
     base_tr.test = tdef
-    artifacts = base_tr.output_path / "aiperf_artifacts"
-    artifacts.mkdir(parents=True)
-    (base_tr.output_path / tdef.success_marker).touch()
-    assert not tdef.was_run_successful(base_tr).is_successful
-    (artifacts / "profile_export_aiperf.csv").touch()
-    assert tdef.was_run_successful(base_tr).is_successful
-    write_export(base_tr, {"request_count": {"avg": 0}})
-    assert not tdef.was_run_successful(base_tr).is_successful, "an invalid JSON beats the CSV"
+    out = base_tr.output_path
+    (out / "aiperf_artifacts").mkdir(parents=True)
+    (out / "aiperf_artifacts" / "profile_export_aiperf.csv").write_text("Metric,avg\n")
+    (out / "aiperf_report.csv").write_text("Metric,avg\n")
+    (out / tdef.success_marker).touch()
+    result = tdef.was_run_successful(base_tr)
+    assert not result.is_successful and "profile_export_aiperf.json" in result.error_message
+
+
+@pytest.mark.parametrize(
+    "data,problem",
+    [
+        (GOOD, None),
+        ({**GOOD, "error_request_count": {"avg": 0}}, None),
+        ({**GOOD, "error_summary": []}, None),
+        ("not json", "not valid JSON"),
+        ("[1]", "not a JSON object"),
+        ({}, "no successful requests"),
+        ({"request_count": 5}, "no successful requests"),
+        ({"request_count": {"avg": True}}, "no successful requests"),
+        ({"request_count": {"avg": "5"}}, "no successful requests"),
+        ({"request_count": {"avg": float("inf")}}, "no successful requests"),
+        ({"request_count": {"avg": 0}}, "no successful requests"),
+        ({**GOOD, "error_request_count": None}, "malformed"),
+        ({**GOOD, "error_request_count": 0}, "malformed"),
+        ({**GOOD, "error_request_count": {}}, "malformed"),
+        ({**GOOD, "error_request_count": {"avg": -1}}, "malformed"),
+        ({**GOOD, "error_request_count": {"avg": float("nan")}}, "malformed"),
+        ({**GOOD, "error_request_count": {"avg": False}}, "malformed"),
+        ({**GOOD, "error_request_count": {"avg": 1}}, "failed requests"),
+        ({**GOOD, "error_summary": None}, "failed requests"),
+        ({**GOOD, "error_summary": [{"count": 1}]}, "failed requests"),
+        ({**GOOD, "error_summary": "boom"}, "failed requests"),
+    ],
+)
+def test_aiperf_run_problem_export_content(tmp_path: Path, data: dict | str, problem: str | None) -> None:
+    write_run(tmp_path, data)
+    found = aiperf_run_problem(tmp_path, "aiperf_report.csv")
+    assert found is None if problem is None else (found is not None and problem in found)
+
+
+def _artifacts_symlink(out: Path) -> None:
+    (out / "aiperf_artifacts").rename(out / "real")
+    (out / "aiperf_artifacts").symlink_to(out / "real")
+
+
+def _export_symlink(out: Path) -> None:
+    export = out / "aiperf_artifacts" / "profile_export_aiperf.json"
+    export.rename(out / "real.json")
+    export.symlink_to(out / "real.json")
+
+
+def _export_dir(out: Path) -> None:
+    export = out / "aiperf_artifacts" / "profile_export_aiperf.json"
+    export.unlink()
+    export.mkdir()
+
+
+def _report_symlink(out: Path) -> None:
+    (out / "aiperf_report.csv").rename(out / "real.csv")
+    (out / "aiperf_report.csv").symlink_to(out / "real.csv")
+
+
+@pytest.mark.parametrize(
+    "mutate,problem",
+    [
+        (lambda out: (out / "aiperf_report.csv").unlink(), "aiperf_report.csv is not a non-empty regular file"),
+        (lambda out: (out / "aiperf_report.csv").write_text(""), "aiperf_report.csv is not a non-empty regular"),
+        (_report_symlink, "aiperf_report.csv is not a non-empty regular file"),
+        (_artifacts_symlink, "aiperf_artifacts is not a directory"),
+        (_export_symlink, "profile_export_aiperf.json is not a regular file"),
+        (_export_dir, "profile_export_aiperf.json is not a regular file"),
+    ],
+)
+def test_aiperf_run_problem_file_types(tmp_path: Path, mutate: Callable[[Path], Any], problem: str) -> None:
+    write_run(tmp_path)
+    assert aiperf_run_problem(tmp_path, "aiperf_report.csv") is None
+    mutate(tmp_path)
+    found = aiperf_run_problem(tmp_path, "aiperf_report.csv")
+    assert found is not None and problem in found
+
+
+def test_aiperf_run_problem_without_artifacts(tmp_path: Path) -> None:
+    (tmp_path / "aiperf_report.csv").write_text("x")
+    assert "aiperf_artifacts is not a directory" in (aiperf_run_problem(tmp_path, "aiperf_report.csv") or "")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../outside.csv",
+        "/abs/report.csv",
+        "a/b.csv",
+        ".hidden.csv",
+        "-x.csv",
+        "a..b.csv",
+        "a.csv\n",
+        "aiperf.log\n",
+        "",
+        "aiperf_artifacts",
+        "AIPERF.LOG",
+        "aiperf-refused.txt",
+        "decode_pod.log",
+        "Prefill_Pod.log",
+        "frontend_pod.log",
+    ],
+)
+def test_report_name_must_be_a_plain_unreserved_name(name: str) -> None:
+    with pytest.raises(ValueError, match="report-name"):
+        make_tdef(aiperf={"report-name": name})
+
+
+def make_tdef_with_marker(marker: str, report: str = "aiperf_report.csv") -> AIDynamoK8sTestDefinition:
+    return AIDynamoK8sTestDefinition(
+        name="dgd",
+        description="d",
+        test_template_name="AIDynamoK8s",
+        cmd_args=make_tdef(aiperf={"report-name": report}).cmd_args,
+        success_marker=marker,
+    )
+
+
+@pytest.mark.parametrize(
+    "marker", ["../m.txt", "a/m.txt", ".m", "m.txt\n", "aiperf_report.csv", "AIPERF_REPORT.CSV", "aiperf.log"]
+)
+def test_success_marker_is_plain_and_distinct_from_report(marker: str) -> None:
+    with pytest.raises(ValueError, match="success_marker"):
+        make_tdef_with_marker(marker)
+    assert make_tdef_with_marker("done.txt").success_marker == "done.txt"
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_wrapper_refuses_existing_artifact_dir(tmp_path: Path, dangling: bool) -> None:
+    script = Path(ai_dynamo_k8s_module.__file__).with_name("aiperf_k8s.sh")
+    artifacts = tmp_path / "aiperf_artifacts"
+    if dangling:
+        artifacts.symlink_to(tmp_path / "missing")
+    else:
+        artifacts.mkdir()
+        (artifacts / "earlier.csv").write_text("earlier")
+    before = sorted(p.name for p in tmp_path.iterdir())
+    args = ["bash", str(script), "--result-dir", str(tmp_path), "--model", "m", "--cmd", "true", "--"]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert "ERROR" in result.stderr and "already exists" in result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert dangling or (artifacts / "earlier.csv").read_text() == "earlier"
 
 
 def test_aiperf_model_defaults_and_installables() -> None:

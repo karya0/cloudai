@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -500,11 +500,26 @@ class KubernetesSystem(System):
         """Run aiperf in the frontend pod's aiperf container and copy its results to the output dir."""
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIPERF_LOG, AIPERF_REFUSED
 
         tdef = job.test_run.test
         if not isinstance(tdef, AIDynamoK8sTestDefinition):
             raise TypeError("Test definition must be an instance of AIDynamoK8sTestDefinition")
         aiperf = tdef.cmd_args.aiperf
+
+        # Results are never removed: earlier results here mean this is not a fresh output dir, so refuse.
+        output_path = job.test_run.output_path
+        names = [AIPERF_ARTIFACTS_DIR, aiperf.report_name, tdef.success_marker, AIPERF_LOG]
+        found = [name for name in names if os.path.lexists(output_path / name)]
+        if found:
+            # Not raised: the caller stores pod logs; the refusal record keeps the run from reading as a success.
+            logging.error(f"Earlier aiperf results {found} under {output_path}; refusing to run aiperf over them")
+            try:
+                (output_path / AIPERF_REFUSED).touch()
+            except OSError as e:
+                logging.error(f"Cannot record the aiperf refusal in {output_path}: {e}")
+            return
+
         container = aiperf.container
         results_path = "/tmp/cloudai/aiperf"
         pod_wrapper_path = "/tmp/cloudai/aiperf.sh"
@@ -514,20 +529,13 @@ class KubernetesSystem(System):
         def exec_cmd(*cmd: str) -> list[str]:
             return self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "-c", container, "--", *cmd)
 
-        # Start clean: a stale remote or local result must never pass for this run's.
-        output_path = job.test_run.output_path
-        try:
-            self._clean_aiperf_outputs(output_path, [AIPERF_ARTIFACTS_DIR, aiperf.report_name, tdef.success_marker])
-        except (OSError, ValueError) as e:
-            # Not raised: the caller stores pod logs; stale local results must not be able to certify this run.
-            logging.error(f"Cannot clear previous aiperf results under {output_path}; not running aiperf: {e}")
-            return
         cp_wrapper_cmd = self.kubectl_cmd(
             "cp", "-c", container, str(aiperf.script.installed_path), f"{pod_ref}:{pod_wrapper_path}"
         )
         try:
+            # The exclusive mkdir fails on an existing results dir, so the copy-back holds only this run's files.
             subprocess.run(
-                exec_cmd("/bin/sh", "-c", f"rm -rf {results_path} && mkdir -p {results_path}"),
+                exec_cmd("/bin/sh", "-c", f"mkdir -p /tmp/cloudai && mkdir {results_path}"),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -572,33 +580,19 @@ class KubernetesSystem(System):
         # Best effort, also after a failed run, for forensics; only a clean exit can earn the marker.
         self._copy_aiperf_results(job, f"{pod_ref}:{results_path}", run_ok)
 
-    @staticmethod
-    def _clean_aiperf_outputs(output_path: Path, names: list[str]) -> None:
-        """Delete each name under output_path; refuse any that resolves outside it, raise if one survives."""
-        root = output_path.resolve()
-        for name in names:
-            target = (root / name).resolve()
-            if target == root or not target.is_relative_to(root):
-                raise ValueError(f"'{name}' resolves outside the output directory {root}")
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink(missing_ok=True)
-            if target.exists():
-                raise OSError(f"{target} still exists after cleanup")
-
     def _exec_aiperf(
         self, job: KubernetesJob, frontend_pod: str, kubectl_exec_cmd: list[str], exec_cmd: Callable[..., list[str]]
     ) -> bool:
         """Run the aiperf wrapper; log any failure at ERROR and return whether it exited cleanly."""
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIPERF_LOG
 
         aiperf = cast(AIDynamoK8sTestDefinition, job.test_run.test).cmd_args.aiperf
         output_path = job.test_run.output_path
         run_ok = False
         try:
             result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=aiperf.timeout)
-            with (output_path / "aiperf.log").open("w") as f:
+            with (output_path / AIPERF_LOG).open("w") as f:
                 f.write(result.stdout)
                 if result.stderr:
                     f.write("\nSTDERR:\n")
@@ -617,12 +611,11 @@ class KubernetesSystem(System):
             )
             try:
                 kill = subprocess.run(exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, timeout=30)
-                # pkill exits 1 when nothing matched (already gone); anything else means it may still be running.
-                if kill.returncode not in (0, 1):
-                    logging.error(
-                        f"pkill aiperf failed (code {kill.returncode}) in pod '{frontend_pod}': "
-                        f"{(kill.stderr or '')[-500:]}; aiperf may still be running"
-                    )
+                # 0: signalled; 1: nothing matched or nothing could be signalled; else pkill failed.
+                logging.error(
+                    f"pkill -f aiperf in pod '{frontend_pod}' exited with code {kill.returncode}"
+                    f"{'' if kill.returncode == 0 else '; aiperf may still be running'}: {(kill.stderr or '')[-500:]}"
+                )
             except Exception as kill_err:
                 logging.error(f"Could not kill aiperf in pod '{frontend_pod}': {kill_err}")
         except Exception as e:
@@ -630,9 +623,8 @@ class KubernetesSystem(System):
         return run_ok
 
     def _copy_aiperf_results(self, job: KubernetesJob, pod_results_path: str, run_ok: bool = True) -> None:
-        from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
-        from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIPERF_JSON, aiperf_export_problem
+        from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import aiperf_run_problem
 
         tdef = cast(AIDynamoK8sTestDefinition, job.test_run.test)
         aiperf = tdef.cmd_args.aiperf
@@ -646,7 +638,7 @@ class KubernetesSystem(System):
         if not run_ok:
             logging.error("aiperf run failed; results copied for inspection only, no success marker")
             return
-        problem = aiperf_export_problem(job.test_run.output_path / AIPERF_ARTIFACTS_DIR / AIPERF_JSON)
+        problem = aiperf_run_problem(job.test_run.output_path, aiperf.report_name)
         if problem:
             logging.error(f"aiperf run not marked successful: {problem}")
             return

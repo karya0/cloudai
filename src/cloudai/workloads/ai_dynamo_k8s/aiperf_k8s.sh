@@ -119,9 +119,11 @@ main() {
   fi
 
   local artifact_dir="$result_dir/aiperf_artifacts"
-  # Remove stale artifacts from any previous run so process_results only
-  # finds CSV files produced by this invocation.
-  rm -rf "$artifact_dir"
+  # Refuse to run over artifacts of an earlier run, so process_results only
+  # finds CSV files produced by this invocation. Earlier files are kept.
+  if [[ -e "$artifact_dir" || -L "$artifact_dir" ]]; then
+    log "ERROR: $artifact_dir already exists; refusing to run over earlier aiperf results" >&2; exit 1
+  fi
   log "Launching aiperf (cmd=${run_cmd[*]}, model=$model, url=localhost:${port})"
 
   "${run_cmd[@]}" \

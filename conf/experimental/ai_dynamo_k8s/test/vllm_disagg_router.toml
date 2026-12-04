@@ -46,7 +46,7 @@ router_mode = "kv"
   #       limits:
   #         memory: 4Gi
   #
-  # The wrapper (dynamo_mocker/aiperf.sh) sets --endpoint-type chat and --streaming itself.
+  # The wrapper (ai_dynamo_k8s/aiperf_k8s.sh) sets --endpoint-type chat and --streaming itself.
   [cmd_args.aiperf]
   container = "aiperf"
 

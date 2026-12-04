@@ -15,7 +15,9 @@
 # limitations under the License.
 
 
+import inspect
 import json
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -32,6 +34,8 @@ from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import DGD_NAME_LABEL
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
+from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
+from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIDynamoK8sAIPerf
 
 TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
 UID = "0f1e2d3c-0000-1111-2222-333344445555"
@@ -93,6 +97,20 @@ def dgd_spec(name: str = "my-graph", api_version: str = "nvidia.com/v1beta1") ->
 GOOD_EXPORT = {"request_count": {"unit": "requests", "avg": 50}}
 
 
+def tree(root: Path) -> dict[str, str]:
+    """Every entry under root, symlinks not followed: a link's target, 'dir', or a file's text."""
+    snapshot: dict[str, str] = {}
+    for dirpath, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = Path(dirpath) / name
+            key = str(path.relative_to(root))
+            if path.is_symlink():
+                snapshot[key] = f"-> {os.readlink(path)}"
+            else:
+                snapshot[key] = "dir" if path.is_dir() else path.read_text()
+    return snapshot
+
+
 def marker_of(job: KubernetesJob) -> Path:
     return job.test_run.output_path / cast(AIDynamoK8sTestDefinition, job.test_run.test).success_marker
 
@@ -113,6 +131,7 @@ def fake_kubectl(
                 artifacts = job.test_run.output_path / "aiperf_artifacts"
                 artifacts.mkdir(exist_ok=True)
                 (artifacts / "profile_export_aiperf.json").write_text(json.dumps(export))
+                (job.test_run.output_path / "aiperf_report.csv").write_text("Metric,avg\nRequest Count,50\n")
             return Mock(stdout="", stderr="cp failed" if cp_rc else "", returncode=cp_rc)
         if "/bin/bash" in cmd and run_exc is not None:
             raise run_exc
@@ -473,7 +492,7 @@ class TestGraphScopedPods:
             "--",
             "/bin/sh",
             "-c",
-            "rm -rf /tmp/cloudai/aiperf && mkdir -p /tmp/cloudai/aiperf",
+            "mkdir -p /tmp/cloudai && mkdir /tmp/cloudai/aiperf",
         ]
         assert cp_in == [
             "kubectl",
@@ -506,15 +525,16 @@ class TestGraphScopedPods:
             str(owned_job.test_run.output_path),
         ]
 
-    def test_aiperf_success_needs_a_clean_export(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
-        marker = marker_of(owned_job)
-        with patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"):
-            with patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=None)):
-                k8s_system._run_aiperf(owned_job)
-            assert not marker.exists()
-            with patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT)):
-                k8s_system._run_aiperf(owned_job)
-        assert marker.exists()
+    @pytest.mark.parametrize("export", [GOOD_EXPORT, None])
+    def test_aiperf_success_needs_a_clean_export(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, export: dict | None
+    ) -> None:
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=export)),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert marker_of(owned_job).is_file() == (export is not None)
         assert (owned_job.test_run.output_path / "aiperf.log").exists()
 
     @pytest.mark.parametrize(
@@ -527,7 +547,8 @@ class TestGraphScopedPods:
             ({"request_count": {"avg": float("nan")}}, "no successful requests"),
             ({"request_count": {"avg": float("inf")}, "error_request_count": {"avg": float("nan")}}, "no successful"),
             ({"request_count": {"avg": 5}, "error_request_count": {"avg": "49"}}, "malformed error_request_count"),
-            ({"request_count": {"avg": 5}, "error_request_count": {"avg": float("nan")}}, "malformed"),
+            ({"request_count": {"avg": 5}, "error_request_count": None}, "malformed error_request_count"),
+            ({"request_count": {"avg": 5}, "error_request_count": {"avg": -1}}, "malformed error_request_count"),
         ],
     )
     def test_aiperf_partial_or_empty_run_withholds_marker(
@@ -544,27 +565,44 @@ class TestGraphScopedPods:
             caplog.at_level("ERROR"),
         ):
             k8s_system._run_aiperf(owned_job)
-        assert not marker_of(owned_job).exists()
+        assert not os.path.lexists(marker_of(owned_job))
         assert reason in caplog.text
 
-    def test_aiperf_clears_stale_results_before_the_run(
-        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    @pytest.mark.parametrize("name", ["aiperf_artifacts", "aiperf_report.csv", "success-marker.txt", "aiperf.log"])
+    @pytest.mark.parametrize("kind", ["populated dir", "file", "symlink to dir", "dangling symlink"])
+    def test_aiperf_refuses_over_earlier_results(
+        self,
+        k8s_system: KubernetesSystem,
+        owned_job: KubernetesJob,
+        caplog: pytest.LogCaptureFixture,
+        name: str,
+        kind: str,
     ) -> None:
         out = owned_job.test_run.output_path
-        tdef = cast(AIDynamoK8sTestDefinition, owned_job.test_run.test)
-        (out / "aiperf_artifacts").mkdir()
-        (out / "aiperf_artifacts" / "profile_export_aiperf.json").write_text(json.dumps(GOOD_EXPORT))
-        (out / tdef.cmd_args.aiperf.report_name).touch()
-        marker_of(owned_job).touch()
+        target = out / name
+        if kind == "populated dir":
+            target.mkdir()
+            (target / "profile_export_aiperf.json").write_text(json.dumps(GOOD_EXPORT))
+        elif kind == "file":
+            target.write_text("earlier")
+        elif kind == "symlink to dir":
+            (out / "elsewhere").mkdir()
+            (out / "elsewhere" / "kept.txt").write_text("kept")
+            target.symlink_to(out / "elsewhere")
+        else:
+            target.symlink_to(out / "missing")
+        before = tree(out)
         with (
-            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
-            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT, cp_rc=1)) as mock_run,
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role") as mock_role,
+            patch("subprocess.run") as mock_run,
+            caplog.at_level("ERROR"),
         ):
             k8s_system._run_aiperf(owned_job)
-        assert not (out / "aiperf_artifacts").exists()
-        assert not (out / tdef.cmd_args.aiperf.report_name).exists()
-        assert not marker_of(owned_job).exists()
-        assert "rm -rf" in mock_run.call_args_list[0].args[0][-1]
+        assert mock_run.call_count == 0 and mock_role.call_count == 0
+        assert "refusing to run aiperf" in caplog.text
+        after = tree(out)
+        assert after.pop("aiperf-refused.txt") == ""
+        assert after == before
 
     @pytest.mark.parametrize("absolute", [False, True])
     def test_aiperf_cleanup_never_deletes_outside_output(
@@ -577,7 +615,10 @@ class TestGraphScopedPods:
         tdef = cast(AIDynamoK8sTestDefinition, owned_job.test_run.test)
         outside = (owned_job.test_run.output_path / "../outside.csv").resolve()
         outside.write_text("keep")
-        tdef.cmd_args.aiperf.report_name = str(outside) if absolute else "../outside.csv"
+        name = str(outside) if absolute else "../outside.csv"
+        with pytest.raises(ValueError, match="report-name"):
+            AIDynamoK8sAIPerf.model_validate({"report-name": name})
+        tdef.cmd_args.aiperf.report_name = name  # assignment skips validation: the run must still refuse
         with (
             patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
             patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT)) as mock_run,
@@ -586,25 +627,20 @@ class TestGraphScopedPods:
             k8s_system._run_aiperf(owned_job)
         assert outside.read_text() == "keep"
         assert mock_run.call_count == 0
-        assert "resolves outside" in caplog.text
-        assert not marker_of(owned_job).exists()
+        assert "refusing to run aiperf" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
 
-    def test_aiperf_cleanup_failure_blocks_the_run_and_marker(
-        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        out = owned_job.test_run.output_path
-        (out / "aiperf_artifacts").mkdir()
-        (out / "aiperf_artifacts" / "profile_export_aiperf.json").write_text(json.dumps(GOOD_EXPORT))
-        with (
-            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
-            patch("shutil.rmtree", side_effect=PermissionError("denied")),
-            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=None)) as mock_run,
-            caplog.at_level("ERROR"),
-        ):
-            k8s_system._run_aiperf(owned_job)
-        assert "Cannot clear previous aiperf results" in caplog.text
-        assert mock_run.call_count == 0
-        assert not marker_of(owned_job).exists()
+    def test_aiperf_code_paths_never_delete(self) -> None:
+        assert not hasattr(KubernetesSystem, "_clean_aiperf_outputs")
+        sources = [
+            inspect.getsource(getattr(KubernetesSystem, m))
+            for m in ("_run_aiperf", "_exec_aiperf", "_copy_aiperf_results")
+        ]
+        sources.append(inspect.getsource(ai_dynamo_k8s_module))
+        sources.append(Path(ai_dynamo_k8s_module.__file__).with_name("aiperf_k8s.sh").read_text())
+        for source in sources:
+            for word in ("rmtree", "unlink", "rmdir", "rm -r", "os.remove"):
+                assert word not in source
 
     def test_aiperf_failed_copy_back_logs_and_has_no_marker(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
@@ -616,7 +652,7 @@ class TestGraphScopedPods:
         ):
             k8s_system._run_aiperf(owned_job)
         assert "Error copying results" in caplog.text
-        assert not marker_of(owned_job).exists()
+        assert not os.path.lexists(marker_of(owned_job))
 
     def test_aiperf_nonzero_exit_is_logged_and_copies_back_but_no_marker(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
@@ -632,7 +668,22 @@ class TestGraphScopedPods:
         assert "code 3" in caplog.text and "boom" in caplog.text
         assert mock_run.call_args_list[-1].args[0][1] == "cp"
         assert (owned_job.test_run.output_path / "aiperf_artifacts").exists()
-        assert not marker_of(owned_job).exists()
+        assert not os.path.lexists(marker_of(owned_job))
+
+    def test_aiperf_exec_exception_is_logged_and_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch(
+                "subprocess.run",
+                side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT, run_exc=RuntimeError("exec broke")),
+            ),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert "Error executing aiperf command" in caplog.text and "exec broke" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
 
     def test_aiperf_timeout_is_configurable_killed_and_logged(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
@@ -654,16 +705,17 @@ class TestGraphScopedPods:
         assert calls[3].args[0][-3:] == ["pkill", "-f", "aiperf"]
         assert calls[4].args[0][1] == "cp"
         assert "timed out after 42s" in caplog.text
-        assert not marker_of(owned_job).exists()
+        assert not os.path.lexists(marker_of(owned_job))
 
-    def test_aiperf_timeout_logs_stderr_and_failed_pkill(
-        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize("rc", [0, 1, 127])
+    def test_aiperf_timeout_logs_stderr_and_every_pkill_rc(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture, rc: int
     ) -> None:
         inner = fake_kubectl(owned_job, export=GOOD_EXPORT, run_exc=TimeoutExpired("k", 5, stderr=b"slow tokenizer"))
 
         def run(cmd: list[str], **kwargs: Any) -> Mock:
             if "pkill" in cmd:
-                return Mock(stdout="", stderr="pkill: not found", returncode=127)
+                return Mock(stdout="", stderr="pkill: not found" if rc == 127 else "", returncode=rc)
             return inner(cmd, **kwargs)
 
         with (
@@ -673,13 +725,17 @@ class TestGraphScopedPods:
         ):
             k8s_system._run_aiperf(owned_job)
         assert "slow tokenizer" in caplog.text
-        assert "pkill aiperf failed (code 127)" in caplog.text
-        assert not marker_of(owned_job).exists()
+        assert f"pkill -f aiperf in pod 'fe' exited with code {rc}" in caplog.text
+        assert ("may still be running" in caplog.text) == (rc != 0)
+        assert not os.path.lexists(marker_of(owned_job))
 
+    @pytest.mark.parametrize(
+        "stderr", ["no such container", "mkdir: can't create directory '/tmp/cloudai/aiperf': File exists"]
+    )
     def test_aiperf_prepare_failure_is_logged_not_raised(
-        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture, stderr: str
     ) -> None:
-        err = CalledProcessError(1, "kubectl", stderr="no such container")
+        err = CalledProcessError(1, "kubectl", stderr=stderr)
         with (
             patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
             patch("subprocess.run", side_effect=err) as mock_run,
@@ -687,8 +743,8 @@ class TestGraphScopedPods:
         ):
             k8s_system._run_aiperf(owned_job)
         assert mock_run.call_count == 1
-        assert "no such container" in caplog.text
-        assert not marker_of(owned_job).exists()
+        assert stderr in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
 
 
 class TestKubeContext:

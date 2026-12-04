@@ -17,11 +17,13 @@
 
 import json
 import math
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cloudai.core import File, Installable, JobStatusResult, TestRun
 from cloudai.models.workload import CmdArgs, TestDefinition
@@ -29,46 +31,94 @@ from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
 
 DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 AIPERF_JSON = "profile_export_aiperf.json"
-AIPERF_CSV = "profile_export_aiperf.csv"
+AIPERF_LOG = "aiperf.log"
+AIPERF_REFUSED = "aiperf-refused.txt"
 # Flags dynamo_mocker/aiperf.sh sets itself; a user value would duplicate or contradict them.
 WRAPPER_FLAGS = frozenset({"model", "url", "artifact-dir", "endpoint-type", "streaming", "no-server-metrics"})
 DEFAULT_ENDPOINT = "v1/chat/completions"
+OUTPUT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Names the run writes into output_path itself (kubernetes_system.py: aiperf.log and <role>_pod.log).
+RESERVED_OUTPUT_NAMES = frozenset(
+    {AIPERF_ARTIFACTS_DIR, AIPERF_LOG, AIPERF_REFUSED, "decode_pod.log", "prefill_pod.log", "frontend_pod.log"}
+)
 
 
-def aiperf_export_problem(path: Path) -> str | None:
-    """
-    Return why an aiperf JSON export is not a complete, error-free run, or None when it is.
+def output_name_problem(name: str) -> str | None:
+    """Return why name cannot be a plain file of its own directly under output_path, or None when it can."""
+    if not OUTPUT_NAME.fullmatch(name) or ".." in name:
+        return f"'{name}' must match {OUTPUT_NAME.pattern} and contain no '..'"
+    if name.casefold() in RESERVED_OUTPUT_NAMES:
+        return f"'{name}' is a name the aiperf run writes itself"
+    return None
 
-    Keys per aiperf 0.13.0 export_models.py (JsonExportData): request_count and error_request_count are
-    {"unit", "avg", ...}; error_request_count is omitted when there were no errors (exclude_none).
-    aiperf itself exits 0 unless every request failed, so the exit code is not enough.
-    """
+
+def _lstat(path: Path) -> os.stat_result | None:
     try:
-        data = json.loads(path.read_text())
+        return path.lstat()
+    except OSError:
+        return None
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Return whether path is a regular file and not a symlink."""
+    st = _lstat(path)
+    return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def _avg(metric: Any) -> float | None:
+    """Return a metric's avg when it is a finite, non-bool number, else None."""
+    value = metric.get("avg") if isinstance(metric, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _read_run(output_path: Path, report_name: str) -> dict | str:
+    """Return the parsed export of the run in output_path, or why its files are unusable (lstat, no symlinks)."""
+    artifacts = output_path / AIPERF_ARTIFACTS_DIR
+    export = artifacts / AIPERF_JSON
+    report = output_path / report_name
+    st = _lstat(artifacts)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        return f"{artifacts} is not a directory"
+    if not _is_regular_file(export):
+        return f"{export} is not a regular file"
+    try:
+        data = json.loads(export.read_text())
     except (OSError, ValueError) as e:
-        return f"{path} is missing or not valid JSON: {e}"
+        return f"{export} is not valid JSON: {e}"
     if not isinstance(data, dict):
-        return f"{path} is not a JSON object"
+        return f"{export} is not a JSON object"
+    if not _is_regular_file(report) or report.lstat().st_size == 0:
+        return f"{report} is not a non-empty regular file"
+    return data
 
-    def count(name: str) -> float | None:
-        """Return the metric's finite numeric avg, else None."""
-        metric = data.get(name)
-        value = metric.get("avg") if isinstance(metric, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            return None
-        return float(value)
 
-    requests = count("request_count")
+def aiperf_run_problem(output_path: Path, report_name: str) -> str | None:
+    """
+    Return why output_path does not hold a complete, error-free aiperf run, or None when it does.
+
+    Shared by the success-marker writer and was_run_successful. Keys per aiperf 0.13.0 export_models.py
+    (JsonExportData): request_count and error_request_count are {"unit", "avg", ...}; error_request_count is
+    omitted when there were no errors (exclude_none). aiperf exits 0 unless every request failed, so the exit
+    code is not enough.
+    """
+    data = _read_run(output_path, report_name)
+    if isinstance(data, str):
+        return data
+    export = output_path / AIPERF_ARTIFACTS_DIR / AIPERF_JSON
+    requests = _avg(data.get("request_count"))
     if requests is None or requests <= 0:
-        return f"{path} has no successful requests (request_count={requests})"
-    errors = 0.0
-    if data.get("error_request_count") is not None:  # omitted by aiperf when there were no errors
-        parsed = count("error_request_count")
-        if parsed is None:
-            return f"{path} has a malformed error_request_count: {data['error_request_count']!r}"
-        errors = parsed
-    if errors > 0 or data.get("error_summary"):
-        return f"{path} reports failed requests (error_request_count={errors}, successful={requests})"
+        return f"{export} has no successful requests (request_count={data.get('request_count')!r})"
+    if "error_request_count" in data:  # omitted by aiperf when there were no errors
+        errors = _avg(data["error_request_count"])
+        if errors is None or errors < 0:
+            return f"{export} has a malformed error_request_count: {data['error_request_count']!r}"
+        if errors != 0:
+            return f"{export} reports failed requests (error_request_count={errors}, successful={requests})"
+    summary = data.get("error_summary", [])
+    if not isinstance(summary, (list, dict)) or summary:
+        return f"{export} reports failed requests (error_summary={summary!r})"
     return None
 
 
@@ -85,6 +135,14 @@ class AIDynamoK8sAIPerf(BaseModel):
     # A copy of dynamo_mocker/aiperf.sh under a distinct name: installs go to install_path/<name>, and
     # ai_dynamo/aiperf.sh and dynamo_mocker/aiperf.sh would otherwise collide there.
     script: File = File(Path(__file__).parent / "aiperf_k8s.sh")
+
+    @field_validator("report_name")
+    @classmethod
+    def _report_name_is_plain(cls, value: str) -> str:
+        problem = output_name_problem(value)
+        if problem:
+            raise ValueError(f"aiperf report-name {problem}")
+        return value
 
     @field_validator("args")
     @classmethod
@@ -139,13 +197,26 @@ class AIDynamoK8sTestDefinition(TestDefinition):
     Test definition for a native DynamoGraphDeployment template on Kubernetes.
 
     Requires 'kube_context' in the system config and iterations = 1. Known limits: the time_limit deadline is
-    checked only between monitor polls, the kubectl cp/exec calls use fixed timeouts, and the installer does not
-    use the pinned context.
+    checked only between monitor polls, the prepare and pkill calls use fixed timeouts, and the installer does not
+    use the pinned context. aiperf results are never removed: a run refuses to start over earlier ones.
+    Accepted limits of that design: after a timeout, pkill exit 1 means either nothing matched or nothing could
+    be signalled; the check for earlier results and the writes after it are not atomic (runner output dirs are
+    stamped to the second); in an unwritable output dir a refusal leaves no aiperf-refused.txt, so its ERROR log
+    line is the only record; the copy-back kubectl cp has no timeout.
     """
 
     model_config = ConfigDict(extra="forbid")
     cmd_args: AIDynamoK8sCmdArgs
     success_marker: str = "success-marker.txt"
+
+    @model_validator(mode="after")
+    def _output_names_are_distinct(self) -> "AIDynamoK8sTestDefinition":
+        problem = output_name_problem(self.success_marker)
+        if problem:
+            raise ValueError(f"success_marker {problem}")
+        if self.success_marker.casefold() == self.cmd_args.aiperf.report_name.casefold():
+            raise ValueError(f"success_marker and aiperf report-name are both '{self.success_marker}'")
+        return self
 
     @property
     def installables(self) -> list[Installable]:
@@ -153,15 +224,10 @@ class AIDynamoK8sTestDefinition(TestDefinition):
 
     def was_run_successful(self, tr: TestRun) -> JobStatusResult:
         success_marker = tr.output_path / self.success_marker
-        if not success_marker.exists():
+        if not _is_regular_file(success_marker):
             return JobStatusResult(False, error_message=f"Success marker file not found: {success_marker.absolute()}")
-        artifacts = tr.output_path / AIPERF_ARTIFACTS_DIR
-        json_path = artifacts / AIPERF_JSON
-        if json_path.exists():  # a directory here is a bad export, not an absent one
-            problem = aiperf_export_problem(json_path)
-            return JobStatusResult(False, error_message=problem) if problem else JobStatusResult(True)
-        # CSV is a fallback only when the JSON export is absent.
-        for csv_file in (artifacts / AIPERF_CSV, tr.output_path / self.cmd_args.aiperf.report_name):
-            if csv_file.is_file():
-                return JobStatusResult(True)
-        return JobStatusResult(False, error_message=f"aiperf results not found under {tr.output_path.absolute()}")
+        refused = tr.output_path / AIPERF_REFUSED
+        if os.path.lexists(refused):
+            return JobStatusResult(False, error_message=f"aiperf refused to run over earlier results: {refused}")
+        problem = aiperf_run_problem(tr.output_path, self.cmd_args.aiperf.report_name)
+        return JobStatusResult(False, error_message=problem) if problem else JobStatusResult(True)
