@@ -165,6 +165,7 @@ def test_delete_dynamo_graph_deployment(k8s_system: KubernetesSystem, job_name: 
             ["kubectl", "delete", "dgd", job_name, "-n", k8s_system.default_namespace],
             capture_output=True,
             text=True,
+            errors="replace",
         )
 
 

@@ -345,7 +345,10 @@ def test_legacy_create_still_deletes_first_and_uses_v1alpha1(k8s_system: Kuberne
         k8s_system._create_dynamo_graph_deployment(spec)
 
     mock_run.assert_called_once_with(
-        ["kubectl", "delete", "dgd", "test-namespace", "-n", "test-namespace"], capture_output=True, text=True
+        ["kubectl", "delete", "dgd", "test-namespace", "-n", "test-namespace"],
+        capture_output=True,
+        text=True,
+        errors="replace",
     )
     assert c.call_args.kwargs["version"] == "v1alpha1"
 
