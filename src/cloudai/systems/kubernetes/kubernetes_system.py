@@ -516,9 +516,12 @@ class KubernetesSystem(System):
 
         # Start clean: a stale remote or local result must never pass for this run's.
         output_path = job.test_run.output_path
-        shutil.rmtree(output_path / AIPERF_ARTIFACTS_DIR, ignore_errors=True)
-        (output_path / aiperf.report_name).unlink(missing_ok=True)
-        (output_path / tdef.success_marker).unlink(missing_ok=True)
+        try:
+            self._clean_aiperf_outputs(output_path, [AIPERF_ARTIFACTS_DIR, aiperf.report_name, tdef.success_marker])
+        except (OSError, ValueError) as e:
+            # Not raised: the caller stores pod logs; stale local results must not be able to certify this run.
+            logging.error(f"Cannot clear previous aiperf results under {output_path}; not running aiperf: {e}")
+            return
         cp_wrapper_cmd = self.kubectl_cmd(
             "cp", "-c", container, str(aiperf.script.installed_path), f"{pod_ref}:{pod_wrapper_path}"
         )
@@ -569,6 +572,21 @@ class KubernetesSystem(System):
         # Best effort, also after a failed run, for forensics; only a clean exit can earn the marker.
         self._copy_aiperf_results(job, f"{pod_ref}:{results_path}", run_ok)
 
+    @staticmethod
+    def _clean_aiperf_outputs(output_path: Path, names: list[str]) -> None:
+        """Delete each name under output_path; refuse any that resolves outside it, raise if one survives."""
+        root = output_path.resolve()
+        for name in names:
+            target = (root / name).resolve()
+            if target == root or not target.is_relative_to(root):
+                raise ValueError(f"'{name}' resolves outside the output directory {root}")
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink(missing_ok=True)
+            if target.exists():
+                raise OSError(f"{target} still exists after cleanup")
+
     def _exec_aiperf(
         self, job: KubernetesJob, frontend_pod: str, kubectl_exec_cmd: list[str], exec_cmd: Callable[..., list[str]]
     ) -> bool:
@@ -591,12 +609,22 @@ class KubernetesSystem(System):
                     f"aiperf exited with code {result.returncode} in pod '{frontend_pod}': "
                     f"{(result.stderr or '')[-1000:]}"
                 )
-        except subprocess.TimeoutExpired:
-            logging.error(f"aiperf timed out after {aiperf.timeout}s in pod '{frontend_pod}'; killing it")
+        except subprocess.TimeoutExpired as e:
+            stderr = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            logging.error(
+                f"aiperf timed out after {aiperf.timeout}s in pod '{frontend_pod}'; killing it. "
+                f"stderr: {stderr[-1000:]}"
+            )
             try:
-                subprocess.run(exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, timeout=30)
-            except Exception as e:
-                logging.warning(f"Could not kill aiperf in pod '{frontend_pod}': {e}")
+                kill = subprocess.run(exec_cmd("pkill", "-f", "aiperf"), capture_output=True, text=True, timeout=30)
+                # pkill exits 1 when nothing matched (already gone); anything else means it may still be running.
+                if kill.returncode not in (0, 1):
+                    logging.error(
+                        f"pkill aiperf failed (code {kill.returncode}) in pod '{frontend_pod}': "
+                        f"{(kill.stderr or '')[-500:]}; aiperf may still be running"
+                    )
+            except Exception as kill_err:
+                logging.error(f"Could not kill aiperf in pod '{frontend_pod}': {kill_err}")
         except Exception as e:
             logging.error(f"Error executing aiperf command in pod '{frontend_pod}': {e}")
         return run_ok

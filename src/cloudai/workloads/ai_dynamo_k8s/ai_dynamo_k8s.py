@@ -16,6 +16,7 @@
 
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -50,14 +51,22 @@ def aiperf_export_problem(path: Path) -> str | None:
         return f"{path} is not a JSON object"
 
     def count(name: str) -> float | None:
+        """Return the metric's finite numeric avg, else None."""
         metric = data.get(name)
         value = metric.get("avg") if isinstance(metric, dict) else None
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return float(value)
 
     requests = count("request_count")
     if requests is None or requests <= 0:
         return f"{path} has no successful requests (request_count={requests})"
-    errors = count("error_request_count") or 0
+    errors = 0.0
+    if data.get("error_request_count") is not None:  # omitted by aiperf when there were no errors
+        parsed = count("error_request_count")
+        if parsed is None:
+            return f"{path} has a malformed error_request_count: {data['error_request_count']!r}"
+        errors = parsed
     if errors > 0 or data.get("error_summary"):
         return f"{path} reports failed requests (error_request_count={errors}, successful={requests})"
     return None
@@ -80,7 +89,8 @@ class AIDynamoK8sAIPerf(BaseModel):
     @field_validator("args")
     @classmethod
     def _args_not_owned_by_wrapper(cls, value: dict[str, Any]) -> dict[str, Any]:
-        clash = sorted(k for k in value if k.lstrip("-").replace("_", "-") in WRAPPER_FLAGS)
+        # A "flag=value" key renders as --flag=value, so only the part before "=" names the flag.
+        clash = sorted(k for k in value if k.split("=", 1)[0].lstrip("-").replace("_", "-") in WRAPPER_FLAGS)
         if clash:
             raise ValueError(f"aiperf args {clash} are set by the wrapper itself (aiperf_k8s.sh); remove them")
         return value
@@ -147,7 +157,7 @@ class AIDynamoK8sTestDefinition(TestDefinition):
             return JobStatusResult(False, error_message=f"Success marker file not found: {success_marker.absolute()}")
         artifacts = tr.output_path / AIPERF_ARTIFACTS_DIR
         json_path = artifacts / AIPERF_JSON
-        if json_path.is_file():
+        if json_path.exists():  # a directory here is a bad export, not an absent one
             problem = aiperf_export_problem(json_path)
             return JobStatusResult(False, error_message=problem) if problem else JobStatusResult(True)
         # CSV is a fallback only when the JSON export is absent.

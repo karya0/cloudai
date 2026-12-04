@@ -524,6 +524,10 @@ class TestGraphScopedPods:
             ({"request_count": {"avg": 0}}, "no successful requests"),
             ({"request_throughput": {"avg": 1}}, "no successful requests"),
             ({"request_count": {"avg": 5}, "error_summary": [{"count": 1}]}, "failed requests"),
+            ({"request_count": {"avg": float("nan")}}, "no successful requests"),
+            ({"request_count": {"avg": float("inf")}, "error_request_count": {"avg": float("nan")}}, "no successful"),
+            ({"request_count": {"avg": 5}, "error_request_count": {"avg": "49"}}, "malformed error_request_count"),
+            ({"request_count": {"avg": 5}, "error_request_count": {"avg": float("nan")}}, "malformed"),
         ],
     )
     def test_aiperf_partial_or_empty_run_withholds_marker(
@@ -561,6 +565,46 @@ class TestGraphScopedPods:
         assert not (out / tdef.cmd_args.aiperf.report_name).exists()
         assert not marker_of(owned_job).exists()
         assert "rm -rf" in mock_run.call_args_list[0].args[0][-1]
+
+    @pytest.mark.parametrize("absolute", [False, True])
+    def test_aiperf_cleanup_never_deletes_outside_output(
+        self,
+        k8s_system: KubernetesSystem,
+        owned_job: KubernetesJob,
+        caplog: pytest.LogCaptureFixture,
+        absolute: bool,
+    ) -> None:
+        tdef = cast(AIDynamoK8sTestDefinition, owned_job.test_run.test)
+        outside = (owned_job.test_run.output_path / "../outside.csv").resolve()
+        outside.write_text("keep")
+        tdef.cmd_args.aiperf.report_name = str(outside) if absolute else "../outside.csv"
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT)) as mock_run,
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert outside.read_text() == "keep"
+        assert mock_run.call_count == 0
+        assert "resolves outside" in caplog.text
+        assert not marker_of(owned_job).exists()
+
+    def test_aiperf_cleanup_failure_blocks_the_run_and_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        out = owned_job.test_run.output_path
+        (out / "aiperf_artifacts").mkdir()
+        (out / "aiperf_artifacts" / "profile_export_aiperf.json").write_text(json.dumps(GOOD_EXPORT))
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("shutil.rmtree", side_effect=PermissionError("denied")),
+            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=None)) as mock_run,
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert "Cannot clear previous aiperf results" in caplog.text
+        assert mock_run.call_count == 0
+        assert not marker_of(owned_job).exists()
 
     def test_aiperf_failed_copy_back_logs_and_has_no_marker(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
@@ -610,6 +654,26 @@ class TestGraphScopedPods:
         assert calls[3].args[0][-3:] == ["pkill", "-f", "aiperf"]
         assert calls[4].args[0][1] == "cp"
         assert "timed out after 42s" in caplog.text
+        assert not marker_of(owned_job).exists()
+
+    def test_aiperf_timeout_logs_stderr_and_failed_pkill(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        inner = fake_kubectl(owned_job, export=GOOD_EXPORT, run_exc=TimeoutExpired("k", 5, stderr=b"slow tokenizer"))
+
+        def run(cmd: list[str], **kwargs: Any) -> Mock:
+            if "pkill" in cmd:
+                return Mock(stdout="", stderr="pkill: not found", returncode=127)
+            return inner(cmd, **kwargs)
+
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=run),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert "slow tokenizer" in caplog.text
+        assert "pkill aiperf failed (code 127)" in caplog.text
         assert not marker_of(owned_job).exists()
 
     def test_aiperf_prepare_failure_is_logged_not_raised(

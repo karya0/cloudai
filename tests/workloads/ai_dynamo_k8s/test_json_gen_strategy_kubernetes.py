@@ -194,6 +194,22 @@ def test_was_run_successful_needs_marker_and_clean_json(base_tr: TestRun) -> Non
     assert not tdef.was_run_successful(base_tr).is_successful
 
 
+def test_was_run_successful_directory_at_json_path_is_not_absent(base_tr: TestRun) -> None:
+    tdef = make_tdef()
+    base_tr.test = tdef
+    artifacts = base_tr.output_path / "aiperf_artifacts"
+    (artifacts / "profile_export_aiperf.json").mkdir(parents=True)
+    (artifacts / "profile_export_aiperf.csv").touch()
+    (base_tr.output_path / tdef.success_marker).touch()
+    assert not tdef.was_run_successful(base_tr).is_successful
+
+
+@pytest.mark.parametrize("key", ["model=other", "--url=x", "artifact_dir=/x", "streaming"])
+def test_aiperf_args_reject_wrapper_flags_with_inline_value(key: str) -> None:
+    with pytest.raises(ValueError, match="set by the wrapper"):
+        make_tdef(aiperf={"args": {key: True}})
+
+
 def test_was_run_successful_csv_is_only_a_fallback(base_tr: TestRun) -> None:
     tdef = make_tdef()
     base_tr.test = tdef
