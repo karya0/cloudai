@@ -642,6 +642,47 @@ class TestGraphScopedPods:
             for word in ("rmtree", "unlink", "rmdir", "rm -r", "os.remove"):
                 assert word not in source
 
+    def test_aiperf_refusal_record_does_not_follow_symlink(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture, tmp_path: Path
+    ) -> None:
+        out = owned_job.test_run.output_path
+        (out / "aiperf.log").write_text("earlier")
+        outside = tmp_path / "outside-target.txt"
+        outside.write_text("keep")
+        (out / "aiperf-refused.txt").symlink_to(outside)
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role") as mock_role,
+            patch("subprocess.run") as mock_run,
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert outside.read_text() == "keep"
+        assert mock_run.call_count == 0 and mock_role.call_count == 0
+        assert "refusing to run aiperf" in caplog.text and "Cannot record the aiperf refusal" in caplog.text
+
+    def test_aiperf_prepare_oserror_logs_and_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=FileNotFoundError("kubectl")),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert "Cannot prepare the aiperf container" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
+
+    def test_aiperf_copy_back_oserror_logs_and_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with (
+            patch("subprocess.run", side_effect=FileNotFoundError("kubectl")),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+        assert "Error copying results" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
+
     def test_aiperf_failed_copy_back_logs_and_has_no_marker(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
     ) -> None:

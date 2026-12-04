@@ -483,7 +483,11 @@ class KubernetesSystem(System):
             str(job.test_run.output_path),
         )
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as e:
+            logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
+            return
         if result.returncode != 0:
             logging.error(f"Error copying results with command: {' '.join(cmd)}: {result.stderr}")
             return
@@ -515,7 +519,10 @@ class KubernetesSystem(System):
             # Not raised: the caller stores pod logs; the refusal record keeps the run from reading as a success.
             logging.error(f"Earlier aiperf results {found} under {output_path}; refusing to run aiperf over them")
             try:
-                (output_path / AIPERF_REFUSED).touch()
+                # O_EXCL|O_NOFOLLOW: never follow a symlink and never truncate an existing file.
+                os.close(
+                    os.open(output_path / AIPERF_REFUSED, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                )
             except OSError as e:
                 logging.error(f"Cannot record the aiperf refusal in {output_path}: {e}")
             return
@@ -542,7 +549,7 @@ class KubernetesSystem(System):
                 check=True,
             )
             subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, timeout=120, check=True)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
             # Not raised: the caller stores pod logs and the missing marker fails the run.
             logging.error(f"Cannot prepare the aiperf container '{container}' in pod '{frontend_pod}': {e}")
             logging.error(f"stderr: {getattr(e, 'stderr', None)}")
@@ -630,7 +637,11 @@ class KubernetesSystem(System):
         aiperf = tdef.cmd_args.aiperf
         cmd = self.kubectl_cmd("cp", "-c", aiperf.container, pod_results_path, str(job.test_run.output_path))
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as e:
+            logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
+            return
         if result.returncode != 0:
             logging.error(f"Error copying results with command: {' '.join(cmd)}: {result.stderr}")
             return
@@ -831,7 +842,11 @@ class KubernetesSystem(System):
     def _delete_dynamo_graph_deployment(self, job_name: str) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{job_name}'")
         cmd = self.kubectl_cmd("delete", "dgd", job_name, "-n", self.default_namespace)
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as e:
+            logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
+            return
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")
 

@@ -278,6 +278,8 @@ def test_was_run_successful_has_no_csv_fallback(base_tr: TestRun) -> None:
         ({**GOOD, "error_summary": None}, "failed requests"),
         ({**GOOD, "error_summary": [{"count": 1}]}, "failed requests"),
         ({**GOOD, "error_summary": "boom"}, "failed requests"),
+        ({"request_count": {"avg": 10**310}}, "no successful requests"),
+        ({**GOOD, "error_request_count": {"avg": 10**310}}, "malformed"),
     ],
 )
 def test_aiperf_run_problem_export_content(tmp_path: Path, data: dict | str, problem: str | None) -> None:

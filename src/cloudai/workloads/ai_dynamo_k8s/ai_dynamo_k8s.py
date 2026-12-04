@@ -33,7 +33,7 @@ DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 AIPERF_JSON = "profile_export_aiperf.json"
 AIPERF_LOG = "aiperf.log"
 AIPERF_REFUSED = "aiperf-refused.txt"
-# Flags dynamo_mocker/aiperf.sh sets itself; a user value would duplicate or contradict them.
+# Flags aiperf_k8s.sh sets itself; a user value would duplicate or contradict them.
 WRAPPER_FLAGS = frozenset({"model", "url", "artifact-dir", "endpoint-type", "streaming", "no-server-metrics"})
 DEFAULT_ENDPOINT = "v1/chat/completions"
 OUTPUT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -68,9 +68,13 @@ def _is_regular_file(path: Path) -> bool:
 def _avg(metric: Any) -> float | None:
     """Return a metric's avg when it is a finite, non-bool number, else None."""
     value = metric.get("avg") if isinstance(metric, dict) else None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)  # OverflowError for an integer beyond the float range
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _read_run(output_path: Path, report_name: str) -> dict | str:
