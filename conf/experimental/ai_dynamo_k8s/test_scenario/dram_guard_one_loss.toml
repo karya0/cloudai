@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
+# SPDX-License-Identifier: Apache-2.0
+
+name = "dram-guard-one-loss"
+
+[[Tests]]
+id = "dram-guard"
+name = "DRAM Guard one worker loss"
+test_template_name = "AIDynamoK8s"
+time_limit = "00:35:00"
+
+  [Tests.cmd_args]
+  # Point this at a reviewed local standalone Guard DGD with digest-pinned images.
+  # Set a unique name for each attempt. The native manifest supplies image and placement.
+  dgd_template = "local/standalone-guard.yaml"
+  dgd_name = "dram-guard-poc"
+  driver = "dram_guard"
+
+    [Tests.cmd_args.driver_args]
+    model = "Qwen/Qwen3-0.6B"
+    frontend_component = "Frontend"
+    worker_component = "worker"
+    frontend_port = 8000
+    metrics_port = 9090
+    block_size = 64
+    warmup_requests = 36
