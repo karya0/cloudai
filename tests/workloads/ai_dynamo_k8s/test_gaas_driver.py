@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from kubernetes import client
 from pydantic import ValidationError
 
 from cloudai.workloads.ai_dynamo_k8s.drivers import gaas, pods
@@ -119,8 +120,8 @@ def test_scale_requires_expected_topology_and_sends_fenced_patch(
 def test_measurement_rejects_consumer_replaced_during_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx = Mock()
     args = gaas.DriverArgs.model_validate({**ARGS, "requests": 1})
-    frontend = SimpleNamespace(metadata=SimpleNamespace(name="frontend", uid="frontend-uid"))
-    consumer = SimpleNamespace(metadata=SimpleNamespace(name="consumer", uid="consumer-uid"))
+    frontend = client.V1Pod(metadata=client.V1ObjectMeta(name="frontend", uid="frontend-uid"))
+    consumer = client.V1Pod(metadata=client.V1ObjectMeta(name="consumer", uid="consumer-uid"))
     graph = {
         "spec": {
             "components": [

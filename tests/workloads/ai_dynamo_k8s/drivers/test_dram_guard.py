@@ -15,12 +15,13 @@
 # limitations under the License.
 
 import json
-from types import SimpleNamespace
+import time
 from unittest.mock import Mock
 
 import pytest
 
 from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
+from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
 
 
 def _jsonl(*records):
@@ -100,9 +101,22 @@ def test_failed_seed_cannot_delete_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(dram_guard, "_seed", Mock(side_effect=RuntimeError("no seed acknowledgement")))
     delete = Mock()
     monkeypatch.setattr(dram_guard, "delete_pod", delete)
+    ctx = DriverContext(
+        name="graph",
+        uid="graph-uid",
+        namespace="bench",
+        api_version="nvidia.com/v1beta1",
+        run_id="test",
+        core_v1=Mock(),
+        custom_objects_api=Mock(),
+        output_dir=tmp_path,
+        deadline=time.monotonic() + 60,
+        kube_config_path=tmp_path / "config",
+        kube_context="bench",
+    )
 
     with pytest.raises(RuntimeError, match="no seed acknowledgement"):
-        dram_guard.run(SimpleNamespace(output_dir=tmp_path, run_id="test"), dram_guard.DriverArgs(warmup_requests=0))
+        dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
 
     delete.assert_not_called()
     assert not (tmp_path / "dram-guard-result.json").exists()
