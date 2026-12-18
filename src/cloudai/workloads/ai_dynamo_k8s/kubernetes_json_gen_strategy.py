@@ -24,7 +24,7 @@ import yaml
 from cloudai.core import JsonGenStrategy
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 
-from .ai_dynamo_k8s import AIDynamoK8sTestDefinition
+from .ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 
 
 class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
@@ -66,35 +66,38 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
             raise ValueError(f"replicas set for components not in the template: {sorted(unknown)}")
 
         model_replaced = False
-        frontends = 0
         for component in components:
-            pod_meta = component["podTemplate"].get("metadata") or {}
-            component["podTemplate"]["metadata"] = pod_meta
-            pod_meta["labels"] = {**(pod_meta.get("labels") or {}), RUN_ID_LABEL: run_id}
-            if component.get("name") in args.replicas:
-                component["replicas"] = args.replicas[component["name"]]
-            frontend = component.get("type") == "frontend"
-            if frontend:
-                frontends += 1
-                if args.driver is None:
-                    self._require_aiperf_container(component, args.aiperf.container)
-            if not (args.image or args.model or args.extra_env or (frontend and args.router_mode is not None)):
-                continue
-            main = self._main_container(component)
-            if args.image is not None:
-                main["image"] = args.image
-            if args.model is not None:
-                model_replaced = self._replace_model(main, args.model) or model_replaced
-            if frontend and args.router_mode is not None:
-                self._set_env(main, "DYN_ROUTER_MODE", args.router_mode)
-            for name, value in args.extra_env.items():
-                self._set_env(main, name, value)
+            model_replaced = self._apply_component_overrides(component, args, run_id) or model_replaced
 
         if args.model is not None and not model_replaced:
             raise ValueError("No component in the DGD template has a '--model' argument to override")
-        if args.router_mode is not None and frontends == 0:
+        if args.router_mode is not None and not any(c.get("type") == "frontend" for c in components):
             raise ValueError("router_mode is set but the DGD template has no frontend component")
         return deployment
+
+    def _apply_component_overrides(self, component: dict[str, Any], args: AIDynamoK8sCmdArgs, run_id: str) -> bool:
+        pod_meta = component["podTemplate"].get("metadata") or {}
+        component["podTemplate"]["metadata"] = pod_meta
+        pod_meta["labels"] = {**(pod_meta.get("labels") or {}), RUN_ID_LABEL: run_id}
+        if component.get("name") in args.replicas:
+            component["replicas"] = args.replicas[component["name"]]
+
+        frontend = component.get("type") == "frontend"
+        if frontend and args.driver is None:
+            self._require_aiperf_container(component, args.aiperf.container)
+        router_mode = args.router_mode if frontend else None
+        if not (args.image or args.model or args.extra_env or router_mode is not None):
+            return False
+
+        main = self._main_container(component)
+        if args.image is not None:
+            main["image"] = args.image
+        model_replaced = args.model is not None and self._replace_model(main, args.model)
+        if router_mode is not None:
+            self._set_env(main, "DYN_ROUTER_MODE", router_mode)
+        for name, value in args.extra_env.items():
+            self._set_env(main, name, value)
+        return model_replaced
 
     def _main_container(self, component: dict[str, Any]) -> dict[str, Any]:
         containers = component.get("podTemplate", {}).get("spec", {}).get("containers", [])

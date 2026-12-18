@@ -1055,18 +1055,7 @@ class KubernetesSystem(System):
         try:
             if on_created is not None:
                 on_created(created)
-            observe_deadline = time.monotonic() + timeout
-            if deadline is not None:
-                observe_deadline = min(deadline, observe_deadline)
-            while (remaining := observe_deadline - time.monotonic()) > 0:
-                if self._is_dynamo_graph_deployment_observable(
-                    name,
-                    version,
-                    request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
-                ):
-                    return created
-                time.sleep(min(interval, max(0.0, observe_deadline - time.monotonic())))
-            raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
+            self._wait_for_dgd_observable(name, version, timeout, interval, deadline)
         except BaseException:
             try:
                 self._delete_dgd_by_uid(
@@ -1075,6 +1064,23 @@ class KubernetesSystem(System):
             except Exception:
                 logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
             raise
+        return created
+
+    def _wait_for_dgd_observable(
+        self, name: str, version: str, timeout: int, interval: int, deadline: float | None
+    ) -> None:
+        observe_deadline = time.monotonic() + timeout
+        if deadline is not None:
+            observe_deadline = min(deadline, observe_deadline)
+        while (remaining := observe_deadline - time.monotonic()) > 0:
+            if self._is_dynamo_graph_deployment_observable(
+                name,
+                version,
+                request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
+            ):
+                return
+            time.sleep(min(interval, max(0.0, observe_deadline - time.monotonic())))
+        raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
 
     def _reap_lost_create(
         self, name: str, version: str, run_id: str, on_created: Callable[[dict[str, Any]], None] | None

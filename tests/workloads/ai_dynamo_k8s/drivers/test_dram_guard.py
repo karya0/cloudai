@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
 from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
 
 
