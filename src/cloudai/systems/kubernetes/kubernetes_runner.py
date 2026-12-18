@@ -153,7 +153,7 @@ class KubernetesRunner(BaseRunner):
                 kube_context=system.kube_context,
                 cancelled=lambda: self.shutting_down,
             )
-            system.check_owned_dgd_identity(job, ctx.timeout())
+            system.check_owned_dgd_identity(job, ctx.request_timeout())
             driver.run(ctx, driver.DriverArgs.model_validate(test.cmd_args.driver_args))
             ctx.timeout()
         except BaseException as exc:

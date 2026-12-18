@@ -40,6 +40,7 @@ def test_deadline_and_cancellation(tmp_path: Path) -> None:
         kube_context="context",
     )
     assert ctx.timeout(2) == 2
+    assert ctx.request_timeout(2) == (1, 1)
     assert 0 < ctx.timeout(20) <= 10
     with pytest.raises(TimeoutError):
         replace(ctx, deadline=time.monotonic() - 1).timeout()

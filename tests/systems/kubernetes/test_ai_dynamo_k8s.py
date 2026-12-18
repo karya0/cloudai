@@ -301,7 +301,7 @@ class TestCreateOwnedDgd:
         ):
             k8s_system.create_owned_dgd(dgd_spec())
         assert mock_get.call_count == 1
-        assert all(c.kwargs["_request_timeout"] == 10 for c in mock_get.call_args_list)
+        assert all(c.kwargs["_request_timeout"] == (5, 5) for c in mock_get.call_args_list)
         mock_delete.assert_not_called()
 
     def test_lost_create_poll_clamps_last_get_timeout_to_remaining_budget(self, k8s_system: KubernetesSystem) -> None:
@@ -317,7 +317,7 @@ class TestCreateOwnedDgd:
             pytest.raises(TimeoutError, match="lost"),
         ):
             k8s_system.create_owned_dgd(dgd_spec())
-        assert [c.kwargs["_request_timeout"] for c in mock_get.call_args_list] == [10, 4]
+        assert [c.kwargs["_request_timeout"] for c in mock_get.call_args_list] == [(5, 5), (2, 2)]
         assert [c.args[0] for c in mock_sleep.call_args_list] == [3, 3]
 
     def test_lost_create_response_get_failure_logs_and_reraises_original(

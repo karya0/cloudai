@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 from cloudai.core import BaseJob, System
 from cloudai.util.lazy_imports import lazy
+from cloudai.util.utils import kubernetes_request_timeout
 
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 
@@ -801,7 +802,7 @@ class KubernetesSystem(System):
             self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
         self._genai_perf_completed = False
 
-    def _read_owned_dgd(self, job: KubernetesJob, timeout: float) -> dict[str, Any]:
+    def _read_owned_dgd(self, job: KubernetesJob, timeout: tuple[float, float]) -> dict[str, Any]:
         return cast(
             dict,
             self.custom_objects_api.get_namespaced_custom_object(
@@ -814,7 +815,7 @@ class KubernetesSystem(System):
             ),
         )
 
-    def check_owned_dgd_identity(self, job: KubernetesJob, timeout: float) -> None:
+    def check_owned_dgd_identity(self, job: KubernetesJob, timeout: tuple[float, float]) -> None:
         """Require the live graph to match the identity recorded at admission."""
         meta = self._read_owned_dgd(job, timeout)["metadata"]
         if (
@@ -828,7 +829,8 @@ class KubernetesSystem(System):
         deadline = time.monotonic() + DRIVER_CLEANUP_TIMEOUT
         while (remaining := deadline - time.monotonic()) > 0:
             try:
-                meta = self._read_owned_dgd(job, timeout=min(remaining, LOST_CREATE_REQUEST_TIMEOUT))["metadata"]
+                request_timeout = kubernetes_request_timeout(min(remaining, LOST_CREATE_REQUEST_TIMEOUT))
+                meta = self._read_owned_dgd(job, timeout=request_timeout)["metadata"]
             except lazy.k8s.client.ApiException as exc:
                 if exc.status != 404:
                     raise
@@ -838,7 +840,7 @@ class KubernetesSystem(System):
                 pods = self.core_v1.list_namespaced_pod(
                     namespace=self.default_namespace,
                     label_selector=self._owned_pod_selector(job),
-                    _request_timeout=min(remaining, LOST_CREATE_REQUEST_TIMEOUT),
+                    _request_timeout=kubernetes_request_timeout(min(remaining, LOST_CREATE_REQUEST_TIMEOUT)),
                 )
                 if not pods.items:
                     return
@@ -869,7 +871,7 @@ class KubernetesSystem(System):
                             name=pod.metadata.name,
                             namespace=self.default_namespace,
                             container=container.name,
-                            _request_timeout=remaining,
+                            _request_timeout=kubernetes_request_timeout(remaining),
                         )
                         (output_dir / f"{pod.metadata.name}_{container.name}.log").write_text(logs)
                     except Exception:
@@ -1021,12 +1023,12 @@ class KubernetesSystem(System):
         name = job_spec["metadata"]["name"]
         run_id = job_spec["metadata"]["labels"][RUN_ID_LABEL]
         version = self._dgd_version(job_spec.get("apiVersion", ""))
-        request_timeout = LOST_CREATE_REQUEST_TIMEOUT
+        request_timeout: int | tuple[float, float] = LOST_CREATE_REQUEST_TIMEOUT
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"DynamoGraphDeployment '{name}' has no time left for create")
-            request_timeout = min(request_timeout, remaining)
+            request_timeout = kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining))
         try:
             created = self.custom_objects_api.create_namespaced_custom_object(
                 group="nvidia.com",
@@ -1058,7 +1060,9 @@ class KubernetesSystem(System):
                 observe_deadline = min(deadline, observe_deadline)
             while (remaining := observe_deadline - time.monotonic()) > 0:
                 if self._is_dynamo_graph_deployment_observable(
-                    name, version, request_timeout=min(LOST_CREATE_REQUEST_TIMEOUT, remaining)
+                    name,
+                    version,
+                    request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
                 ):
                     return created
                 time.sleep(min(interval, max(0.0, observe_deadline - time.monotonic())))
@@ -1134,7 +1138,7 @@ class KubernetesSystem(System):
                         namespace=self.default_namespace,
                         plural="dynamographdeployments",
                         name=name,
-                        _request_timeout=min(LOST_CREATE_REQUEST_TIMEOUT, remaining),
+                        _request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
                     ),
                 )
             except lazy.k8s.client.ApiException as e:
@@ -1268,7 +1272,7 @@ class KubernetesSystem(System):
                 raise
 
     def _is_dynamo_graph_deployment_observable(
-        self, job_name: str, version: str = "v1alpha1", request_timeout: float | None = None
+        self, job_name: str, version: str = "v1alpha1", request_timeout: tuple[float, float] | None = None
     ) -> bool:
         logging.debug(f"Attempting to observe DynamoGraphDeployment '{job_name}'.")
         try:

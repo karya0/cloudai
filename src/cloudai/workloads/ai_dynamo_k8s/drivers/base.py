@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cloudai.util.utils import kubernetes_request_timeout
+
 if TYPE_CHECKING:
     from kubernetes.client import CoreV1Api, CustomObjectsApi
 
@@ -53,3 +55,7 @@ class DriverContext:
         if remaining <= 0:
             raise TimeoutError("Dynamo experiment driver exceeded time_limit")
         return min(max_seconds, remaining)
+
+    def request_timeout(self, max_seconds: float = 30.0) -> tuple[float, float]:
+        """Return the connect and read timeout pair for a Python Kubernetes API call."""
+        return kubernetes_request_timeout(self.timeout(max_seconds))

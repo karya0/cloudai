@@ -29,6 +29,12 @@ def get_current_username() -> str:
         return ""
 
 
+def kubernetes_request_timeout(seconds: float) -> tuple[float, float]:
+    """Split the Kubernetes client's budget into connect and read timeouts."""
+    # The client supports an integer or a (connect, read) pair and ignores standalone floats.
+    return seconds / 2, seconds / 2
+
+
 def parse_time_limit(limit: str) -> timedelta:
     try:
         if re.match(r"^\d+[smhdw]$", limit, re.IGNORECASE):
