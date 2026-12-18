@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .pods import delete_pod, list_pods, wait_for_pod, wait_for_pod_gone
+from .pods import delete_pod, list_pods, object_dict, wait_for_pod, wait_for_pod_gone
 
 if TYPE_CHECKING:
     from .base import DriverContext
@@ -117,12 +117,18 @@ def _same(ctx: DriverContext, component: str, expected: dict) -> Any:
 def _wait_containers(ctx: DriverContext, component: str, containers: tuple[str, ...]) -> dict:
     while True:
         pod = wait_for_pod(ctx, component, ready=False)
-        listed = {c.name: c for c in pod.status.container_statuses or []}
+        status = pod.status
+        statuses = status.container_statuses if status is not None else None
+        listed = {c.name: c for c in statuses or []}
         if any(c.restart_count or (c.state and c.state.terminated) for c in listed.values()):
             raise RuntimeError(f"{component} stopped or restarted before bootstrap.")
-        if pod.status.pod_ip and all(
-            name in listed and listed[name].state and listed[name].state.running and listed[name].container_id
-            for name in containers
+        if (
+            status
+            and status.pod_ip
+            and all(
+                name in listed and listed[name].state and listed[name].state.running and listed[name].container_id
+                for name in containers
+            )
         ):
             return _stamp(pod, containers)
         time.sleep(ctx.timeout(1))
@@ -138,7 +144,7 @@ def _log(ctx: DriverContext, stamp: dict, component: str, container: str) -> str
 
 
 def _metadata(ctx: DriverContext, stamp: dict, suffix: str) -> dict:
-    obj = ctx.custom_objects_api.get_namespaced_custom_object(
+    result = ctx.custom_objects_api.get_namespaced_custom_object(
         "nvidia.com",
         "v1alpha1",
         ctx.namespace,
@@ -146,7 +152,8 @@ def _metadata(ctx: DriverContext, stamp: dict, suffix: str) -> dict:
         stamp["name"] + suffix,
         _request_timeout=ctx.request_timeout(),
     )
-    meta = obj["metadata"]
+    obj = object_dict(result, "worker discovery record")
+    meta = object_dict(obj.get("metadata"), "worker discovery record metadata")
     owner = _only(meta.get("ownerReferences", []), "discovery Pod owner")
     if (
         meta.get("deletionTimestamp")
@@ -155,7 +162,8 @@ def _metadata(ctx: DriverContext, stamp: dict, suffix: str) -> dict:
         != ("v1", "Pod", stamp["name"], stamp["uid"])
     ):
         raise RuntimeError("Discovery record does not belong to the current worker.")
-    return obj["spec"]["data"]
+    spec = object_dict(obj.get("spec"), "worker discovery record spec")
+    return object_dict(spec.get("data"), "worker discovery record data")
 
 
 def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> _Producer:

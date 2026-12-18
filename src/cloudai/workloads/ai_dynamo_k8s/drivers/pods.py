@@ -25,7 +25,7 @@ from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.util.lazy_imports import lazy
 
 if TYPE_CHECKING:
-    from kubernetes.client import V1Pod
+    from kubernetes.client import V1ObjectMeta, V1Pod
 
     from .base import DriverContext
 
@@ -44,12 +44,26 @@ _OWNERS = {
 }
 
 
+def object_dict(value: object, description: str) -> dict[str, Any]:
+    """Require a JSON object at the Kubernetes custom resource API boundary."""
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Expected an object for {description}")
+    return value
+
+
+def pod_metadata(pod: V1Pod) -> V1ObjectMeta:
+    if pod.metadata is None:
+        raise RuntimeError("Pod metadata is missing")
+    return pod.metadata
+
+
 def owned_graph(ctx: DriverContext) -> dict[str, Any]:
     group, version = ctx.api_version.split("/", 1)
-    obj = ctx.custom_objects_api.get_namespaced_custom_object(
+    result = ctx.custom_objects_api.get_namespaced_custom_object(
         group, version, ctx.namespace, PLURAL, ctx.name, _request_timeout=ctx.request_timeout()
     )
-    meta = obj["metadata"]
+    obj = object_dict(result, "DGD")
+    meta = object_dict(obj.get("metadata"), "DGD metadata")
     if (
         meta["uid"] != ctx.uid
         or meta["name"] != ctx.name
@@ -69,6 +83,7 @@ def _controller(owners: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _verify_owner(ctx: DriverContext, pod: V1Pod) -> None:
+    pod_meta = pod_metadata(pod)
     owners = [
         {
             "controller": owner.controller,
@@ -77,7 +92,7 @@ def _verify_owner(ctx: DriverContext, pod: V1Pod) -> None:
             "name": owner.name,
             "uid": owner.uid,
         }
-        for owner in pod.metadata.owner_references or []
+        for owner in pod_meta.owner_references or []
     ]
     for _ in range(4):
         owner = _controller(owners)
@@ -90,21 +105,22 @@ def _verify_owner(ctx: DriverContext, pod: V1Pod) -> None:
                 or owner["name"] != ctx.name
                 or owner["uid"] != ctx.uid
             ):
-                raise RuntimeError(f"Pod {pod.metadata.name!r} belongs to another graph")
+                raise RuntimeError(f"Pod {pod_meta.name!r} belongs to another graph")
             owned_graph(ctx)
             return
 
         versions, resource = _OWNERS.get((group, kind), ((), ""))
         if version not in versions:
             raise RuntimeError(f"Unsupported owner {kind!r} at {owner['apiVersion']!r}")
-        obj = ctx.custom_objects_api.get_namespaced_custom_object(
+        result = ctx.custom_objects_api.get_namespaced_custom_object(
             group, version, ctx.namespace, resource, owner["name"], _request_timeout=ctx.request_timeout()
         )
-        meta = obj["metadata"]
+        obj = object_dict(result, f"{kind} owner")
+        meta = object_dict(obj.get("metadata"), f"{kind} owner metadata")
         if meta["uid"] != owner["uid"] or meta["name"] != owner["name"] or meta["namespace"] != ctx.namespace:
             raise RuntimeError(f"Owner {kind}/{owner['name']} changed identity")
         owners = meta.get("ownerReferences") or []
-    raise RuntimeError(f"Pod {pod.metadata.name!r} has no supported owner chain to DGD {ctx.name!r}")
+    raise RuntimeError(f"Pod {pod_meta.name!r} has no supported owner chain to DGD {ctx.name!r}")
 
 
 def _component_pods(ctx: DriverContext, component: str) -> list[V1Pod]:
@@ -112,14 +128,18 @@ def _component_pods(ctx: DriverContext, component: str) -> list[V1Pod]:
     pods = ctx.core_v1.list_namespaced_pod(
         ctx.namespace, label_selector=selector, _request_timeout=ctx.request_timeout()
     ).items
-    return [
-        pod
-        for pod in pods
-        if (pod.metadata.labels or {}).get(COMPONENT_LABEL) == component
-        and (pod.metadata.labels or {}).get(GRAPH_LABEL) == ctx.name
-        and (pod.metadata.labels or {}).get(RUN_ID_LABEL) == ctx.run_id
-        and pod.metadata.namespace == ctx.namespace
-    ]
+    matches = []
+    for pod in pods:
+        metadata = pod_metadata(pod)
+        labels = metadata.labels or {}
+        if (
+            labels.get(COMPONENT_LABEL) == component
+            and labels.get(GRAPH_LABEL) == ctx.name
+            and labels.get(RUN_ID_LABEL) == ctx.run_id
+            and metadata.namespace == ctx.namespace
+        ):
+            matches.append(pod)
+    return matches
 
 
 def list_pods(ctx: DriverContext, component: str) -> list[V1Pod]:
@@ -131,20 +151,22 @@ def list_pods(ctx: DriverContext, component: str) -> list[V1Pod]:
 
 
 def pod_ready(pod: V1Pod) -> bool:
+    status = pod.status
     return (
-        not pod.metadata.deletion_timestamp
-        and pod.status.phase == "Running"
-        and any(condition.type == "Ready" and condition.status == "True" for condition in pod.status.conditions or [])
+        not pod_metadata(pod).deletion_timestamp
+        and status is not None
+        and status.phase == "Running"
+        and any(condition.type == "Ready" and condition.status == "True" for condition in status.conditions or [])
     )
 
 
 def wait_for_pod(ctx: DriverContext, component: str, *, different_uid: str | None = None, ready: bool = True) -> V1Pod:
     while True:
-        candidates = [
-            pod
-            for pod in _component_pods(ctx, component)
-            if pod.metadata.uid != different_uid and not pod.metadata.deletion_timestamp
-        ]
+        candidates = []
+        for pod in _component_pods(ctx, component):
+            meta = pod_metadata(pod)
+            if meta.uid != different_uid and not meta.deletion_timestamp:
+                candidates.append(pod)
         if len(candidates) > 1:
             raise RuntimeError(f"Expected one live pod for component {component!r}")
         if candidates and (not ready or pod_ready(candidates[0])):
@@ -154,45 +176,50 @@ def wait_for_pod(ctx: DriverContext, component: str, *, different_uid: str | Non
 
 
 def require_same_pod(ctx: DriverContext, pod: V1Pod, component: str) -> V1Pod:
-    live = [candidate for candidate in list_pods(ctx, component) if not candidate.metadata.deletion_timestamp]
+    expected = pod_metadata(pod)
+    live = [candidate for candidate in list_pods(ctx, component) if not pod_metadata(candidate).deletion_timestamp]
     if (
-        not pod.metadata.uid
+        not expected.uid
         or len(live) != 1
-        or live[0].metadata.uid != pod.metadata.uid
-        or live[0].metadata.name != pod.metadata.name
+        or pod_metadata(live[0]).uid != expected.uid
+        or pod_metadata(live[0]).name != expected.name
     ):
-        raise RuntimeError(f"Component {component!r} no longer has the one expected pod {pod.metadata.name!r}")
+        raise RuntimeError(f"Component {component!r} no longer has the one expected pod {expected.name!r}")
     return live[0]
 
 
 def delete_pod(ctx: DriverContext, pod: V1Pod, *, component: str) -> None:
     current = require_same_pod(ctx, pod, component)
+    meta = pod_metadata(current)
     if not pod_ready(current):
-        raise RuntimeError(f"Refusing to delete a pod that is not Ready: {current.metadata.name}")
-    if (current.metadata.labels or {}).get(COMPONENT_TYPE_LABEL) == "frontend":
-        raise RuntimeError(f"Refusing to delete a frontend pod: {current.metadata.name}")
+        raise RuntimeError(f"Refusing to delete a pod that is not Ready: {meta.name}")
+    if (meta.labels or {}).get(COMPONENT_TYPE_LABEL) == "frontend":
+        raise RuntimeError(f"Refusing to delete a frontend pod: {meta.name}")
     ctx.core_v1.delete_namespaced_pod(
-        current.metadata.name,
+        meta.name,
         ctx.namespace,
-        body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=current.metadata.uid)),
+        body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=meta.uid)),
         _request_timeout=ctx.request_timeout(),
     )
 
 
 def wait_for_pod_gone(ctx: DriverContext, pod: V1Pod, *, component: str) -> None:
-    if (pod.metadata.labels or {}).get(COMPONENT_LABEL) != component or not pod.metadata.uid:
+    expected = pod_metadata(pod)
+    if (expected.labels or {}).get(COMPONENT_LABEL) != component or not expected.uid:
         raise RuntimeError(f"Expected a pod identity for component {component!r}")
     # Check the name directly. A terminating pod can lose its labels or owner before it is removed.
     while True:
         try:
             current = ctx.core_v1.read_namespaced_pod(
-                pod.metadata.name, ctx.namespace, _request_timeout=ctx.request_timeout()
+                expected.name, ctx.namespace, _request_timeout=ctx.request_timeout()
             )
-        except lazy.k8s.client.exceptions.ApiException as error:
+        except lazy.k8s.client.ApiException as error:
             if error.status != 404:
                 raise
             return
-        if current.metadata.uid != pod.metadata.uid:
+        if not isinstance(current, lazy.k8s.client.V1Pod):
+            raise RuntimeError(f"Unexpected response when checking Pod {expected.name!r}")
+        if pod_metadata(current).uid != expected.uid:
             return
         time.sleep(ctx.timeout(1))
 

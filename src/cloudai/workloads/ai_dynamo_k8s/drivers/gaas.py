@@ -32,6 +32,7 @@ from .pods import (
     kubectl,
     list_pods,
     owned_graph,
+    pod_metadata,
     pod_ready,
     require_same_pod,
     wait_for_pod,
@@ -130,14 +131,19 @@ print(json.dumps({
 """
 
 
+def _pod_node(pod: V1Pod) -> str | None:
+    return pod.spec.node_name if pod.spec is not None else None
+
+
 def _pod_identity(pod: V1Pod) -> dict[str, Any]:
+    meta = pod_metadata(pod)
+    statuses = pod.status.container_statuses if pod.status is not None else None
     return {
-        "name": pod.metadata.name,
-        "uid": pod.metadata.uid,
-        "node": pod.spec.node_name,
+        "name": meta.name,
+        "uid": meta.uid,
+        "node": _pod_node(pod),
         "containers": {
-            status.name: {"restarts": status.restart_count, "id": status.container_id}
-            for status in pod.status.container_statuses or []
+            status.name: {"restarts": status.restart_count, "id": status.container_id} for status in statuses or []
         },
     }
 
@@ -149,7 +155,8 @@ def _guard_pod(ctx: DriverContext, args: DriverArgs) -> V1Pod:
     if len(pods) != 1 or not pod_ready(pods[0]):
         raise RuntimeError("GaaS requires one Ready pre-provisioned Guard pod matching guard_selector")
     pod = pods[0]
-    if pod.metadata.namespace != ctx.namespace or not pod.metadata.uid:
+    meta = pod_metadata(pod)
+    if meta.namespace != ctx.namespace or not meta.uid:
         raise RuntimeError("Guard pod identity is incomplete")
     if args.guard_container not in _pod_identity(pod)["containers"]:
         raise RuntimeError(f"Guard pod does not contain {args.guard_container!r}")
@@ -167,7 +174,7 @@ def _guard_log(ctx: DriverContext, args: DriverArgs, guard: V1Pod) -> str:
 
 def _pod_log(ctx: DriverContext, pod: V1Pod, container: str = "main") -> str:
     return ctx.core_v1.read_namespaced_pod_log(
-        pod.metadata.name,
+        pod_metadata(pod).name,
         ctx.namespace,
         container=container,
         timestamps=True,
@@ -256,6 +263,10 @@ def _set_replicas(
 def _run_traffic(
     ctx: DriverContext, args: DriverArgs, frontend: V1Pod, worker: V1Pod, output: Path, phase: str
 ) -> list[dict[str, Any]]:
+    frontend_meta = pod_metadata(frontend)
+    frontend_name, frontend_uid = frontend_meta.name, frontend_meta.uid
+    if not frontend_name or not frontend_uid:
+        raise RuntimeError("Frontend pod identity is incomplete")
     warming = phase == "warm"
     replicas = (1, 0) if warming else (0, 1)
     active = args.producer if warming else args.consumer
@@ -278,14 +289,14 @@ def _run_traffic(
                 stdout = kubectl(
                     ctx,
                     "exec",
-                    frontend.metadata.name,
+                    frontend_name,
                     "-c",
                     "main",
                     "--",
                     "python3",
                     "-c",
                     _PROBE,
-                    frontend.metadata.uid,
+                    frontend_uid,
                     str(args.frontend_port),
                     args.model,
                     f"{prefix}Request {index + 1}",
@@ -418,7 +429,8 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
 
 
 def _check_topology(ctx: DriverContext, args: DriverArgs, guard: V1Pod, worker: V1Pod) -> None:
-    if not guard.spec.node_name or guard.spec.node_name != worker.spec.node_name:
+    node = _pod_node(guard)
+    if not node or node != _pod_node(worker):
         raise RuntimeError("GaaS worker and Guard must run on the same node")
     if _pod_identity(_guard_pod(ctx, args)) != _pod_identity(guard):
         raise RuntimeError("Guard changed identity")
