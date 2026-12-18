@@ -185,7 +185,7 @@ class TestCreateOwnedDgd:
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(TimeoutError),
         ):
-            k8s_system.create_owned_dgd(dgd_spec(), timeout=0)
+            k8s_system.create_owned_dgd(dgd_spec(), timeout=0, on_created=Mock())
 
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
@@ -273,7 +273,7 @@ class TestCreateOwnedDgd:
         assert "my-graph" in text and "test-namespace" in text and RUN_ID in text
         assert f"get dgd -n test-namespace -l {RUN_ID_LABEL}={RUN_ID}" in text
 
-    def test_lost_create_on_created_failure_still_deletes_and_reraises_original(
+    def test_lost_create_on_created_failure_skips_delete_and_reraises_original(
         self, k8s_system: KubernetesSystem
     ) -> None:
         api = k8s_system.custom_objects_api
@@ -286,7 +286,7 @@ class TestCreateOwnedDgd:
             pytest.raises(TimeoutError, match="lost"),
         ):
             k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock(side_effect=OSError("disk")))
-        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+        mock_delete.assert_not_called()
 
     def test_lost_create_get_timeouts_count_as_not_seen_and_end_at_deadline(self, k8s_system: KubernetesSystem) -> None:
         api = k8s_system.custom_objects_api
@@ -357,9 +357,16 @@ def test_legacy_create_still_deletes_first_and_uses_v1alpha1(k8s_system: Kuberne
 
 class TestDeleteOwnedDgd:
     def test_uses_uid_precondition(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        created = created_response()
+        created["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        api = k8s_system.custom_objects_api
         with (
             patch("subprocess.run") as mock_run,
-            patch.object(k8s_system.custom_objects_api, "delete_namespaced_custom_object") as mock_delete,
+            patch.object(api, "get_namespaced_custom_object", side_effect=[created, client.ApiException(status=404)]),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch.object(
+                k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[])
+            ) as mock_pods,
         ):
             k8s_system.delete_owned_dgd(owned_job)
 
@@ -369,23 +376,41 @@ class TestDeleteOwnedDgd:
         assert kwargs["version"] == "v1beta1"
         assert kwargs["namespace"] == "test-namespace"
         assert kwargs["body"] == client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=UID))
+        assert kwargs["_request_timeout"] == 10
+        assert mock_pods.call_args.kwargs["label_selector"] == SELECTOR
+        assert owned_job.cleanup_verified
 
-    @pytest.mark.parametrize("status", [404, 409])
-    def test_not_found_or_other_uid_is_not_an_error(
-        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, status: int
-    ) -> None:
-        with patch.object(
-            k8s_system.custom_objects_api,
-            "delete_namespaced_custom_object",
-            side_effect=client.ApiException(status=status),
+    def test_delete_conflict_raises(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        created = created_response()
+        created["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "get_namespaced_custom_object", return_value=created),
+            patch.object(api, "delete_namespaced_custom_object", side_effect=client.ApiException(status=409)),
+            pytest.raises(client.ApiException) as error,
         ):
             k8s_system.delete_owned_dgd(owned_job)
+        assert error.value.status == 409
+        assert not owned_job.cleanup_verified
+
+    def test_mismatched_run_id_refuses_delete(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
+        created = created_response()
+        created["metadata"]["labels"] = {RUN_ID_LABEL: "another-run"}
+        api = k8s_system.custom_objects_api
+        with (
+            patch.object(api, "get_namespaced_custom_object", return_value=created),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(RuntimeError, match="no longer matches"),
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+        mock_delete.assert_not_called()
 
     def test_without_uid_deletes_nothing(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
         owned_job.uid = None
         with (
             patch("subprocess.run") as mock_run,
             patch.object(k8s_system.custom_objects_api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(RuntimeError, match="no recorded UID"),
         ):
             k8s_system.delete_owned_dgd(owned_job)
         mock_run.assert_not_called()
@@ -393,7 +418,7 @@ class TestDeleteOwnedDgd:
 
     def test_kill_uses_uid_delete(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
         with (
-            patch.object(KubernetesSystem, "store_logs_for_job"),
+            patch.object(KubernetesSystem, "collect_driver_logs"),
             patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
             patch.object(KubernetesSystem, "delete_job") as mock_by_name,
         ):
@@ -691,6 +716,14 @@ class TestGraphScopedPods:
         assert "Error copying results" in caplog.text
         assert not os.path.lexists(marker_of(owned_job))
 
+    def test_aiperf_copy_back_timeout_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        with patch("subprocess.run", side_effect=TimeoutExpired("copy results", 120)) as mock_run:
+            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+        assert mock_run.call_args.kwargs["timeout"] == 120
+        assert not os.path.lexists(marker_of(owned_job))
+
     def test_aiperf_copy_back_decode_error_logs_and_has_no_marker(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -896,7 +929,7 @@ class TestRunner:
         runner._deadlines[owned_tr] = time.monotonic() - 1
 
         with (
-            patch.object(KubernetesSystem, "store_logs_for_job"),
+            patch.object(KubernetesSystem, "collect_driver_logs"),
             patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
             pytest.raises(TimeoutError, match="exceeded time_limit"),
         ):
@@ -955,7 +988,7 @@ def test_inline_driver_runner(
         created["metadata"]["labels"] = spec["metadata"]["labels"]
         on_created(created)
         missing = client.ApiException(status=404)
-        get_dgd.side_effect = [missing] if expired else [created, missing]
+        get_dgd.side_effect = [missing, missing] if expired else [created, created, missing]
         return created
 
     with (
@@ -993,9 +1026,12 @@ def test_inline_driver_runner(
         )
         assert ctx.output_dir == tr.output_path / "driver"
     assert (tr.output_path / "success-marker.txt").exists() is (not failure)
-    assert get_dgd.call_count == (1 if expired else 2)
-    delete_dgd.assert_called_once()
-    assert delete_dgd.call_args.kwargs["body"].preconditions.uid == UID
+    assert get_dgd.call_count == (2 if expired else 3)
+    if expired:
+        delete_dgd.assert_not_called()
+    else:
+        delete_dgd.assert_called_once()
+        assert delete_dgd.call_args.kwargs["body"].preconditions.uid == UID
     saved_test = json.loads(report.read_text())["tests"][0]
     assert saved_test["status"] == ("failed" if failure else "completed")
     (saved_run,) = saved_test["runs"]
@@ -1097,7 +1133,7 @@ class TestPostCreateFailure:
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(type(exc)),
         ):
-            k8s_system.create_owned_dgd(dgd_spec())
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock())
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
     def test_on_created_runs_before_poll_and_failure_reaps(self, k8s_system: KubernetesSystem) -> None:
@@ -1115,7 +1151,7 @@ class TestPostCreateFailure:
         assert seen == [(UID, 0)]
         mock_delete.assert_called_once()
 
-    def test_on_created_failure_deletes_by_uid(self, k8s_system: KubernetesSystem) -> None:
+    def test_on_created_failure_does_not_delete(self, k8s_system: KubernetesSystem) -> None:
         api = k8s_system.custom_objects_api
         with (
             patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
@@ -1123,7 +1159,7 @@ class TestPostCreateFailure:
             pytest.raises(OSError),
         ):
             k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock(side_effect=OSError("disk")))
-        assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
+        mock_delete.assert_not_called()
 
     def test_runner_persists_created_dgd(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
         api = cast(KubernetesSystem, runner.system).custom_objects_api
@@ -1241,7 +1277,7 @@ class TestOwnedReadiness:
 class TestKillAlwaysDeletes:
     def test_log_error_still_deletes_by_uid(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
         with (
-            patch.object(KubernetesSystem, "store_logs_for_job", side_effect=OSError("disk")),
+            patch.object(KubernetesSystem, "collect_driver_logs", side_effect=OSError("disk")),
             patch.object(KubernetesSystem, "delete_owned_dgd") as mock_owned,
             pytest.raises(OSError),
         ):
@@ -1270,6 +1306,60 @@ class TestSubmitGuards:
 
 
 class TestStoreLogsForOwnedGraph:
+    def test_native_kill_preserves_stdout_when_budget_expires_before_first_read(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        output = owned_job.test_run.output_path
+        output.mkdir(parents=True, exist_ok=True)
+        stdout = output / "stdout.txt"
+        stdout.write_text("existing-log\n")
+        pod = client.V1Pod(metadata=client.V1ObjectMeta(name="frontend-0"))
+
+        with (
+            patch("cloudai.systems.kubernetes.kubernetes_system.time") as clock,
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[pod])),
+            patch.object(k8s_system.core_v1, "read_namespaced_pod_log") as logs,
+            patch.object(KubernetesSystem, "delete_owned_dgd"),
+        ):
+            clock.monotonic.side_effect = [0.0, 0.0, 10.0]
+            k8s_system.kill(owned_job)
+
+        logs.assert_not_called()
+        assert stdout.read_text() == "existing-log\n"
+
+    @pytest.mark.parametrize("sidecar_read_time", [2.0, 10.0])
+    def test_native_kill_stores_logs_within_budget(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, sidecar_read_time: float
+    ) -> None:
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(name="frontend-0"),
+            spec=client.V1PodSpec(containers=[client.V1Container(name="main"), client.V1Container(name="aiperf")]),
+        )
+        with (
+            patch("cloudai.systems.kubernetes.kubernetes_system.time") as clock,
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[pod])) as pods,
+            patch.object(k8s_system.core_v1, "read_namespaced_pod_log", side_effect=["main-log", "aiperf-log"]) as logs,
+            patch.object(KubernetesSystem, "delete_owned_dgd") as delete,
+        ):
+            clock.monotonic.side_effect = [0.0, 0.0, 1.0, sidecar_read_time]
+            k8s_system.kill(owned_job)
+
+        output = owned_job.test_run.output_path
+        assert (output / "stdout.txt").read_text() == "main-log\n"
+        assert (output / "frontend-0.txt").read_text() == "main-log"
+        sidecar = output / "frontend-0_aiperf.log"
+        pods.assert_called_once_with(
+            namespace=k8s_system.default_namespace, label_selector=SELECTOR, _request_timeout=(5.0, 5.0)
+        )
+        reads = [(args.kwargs["container"], args.kwargs["_request_timeout"]) for args in logs.call_args_list]
+        if sidecar_read_time == 2.0:
+            assert sidecar.read_text() == "aiperf-log"
+            assert reads == [("main", (4.5, 4.5)), ("aiperf", (4.0, 4.0))]
+        else:
+            assert not sidecar.exists()
+            assert reads == [("main", (4.5, 4.5))]
+        delete.assert_called_once_with(owned_job)
+
     def test_reads_main_container_and_stores_aiperf_log(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, tmp_path: Path
     ) -> None:

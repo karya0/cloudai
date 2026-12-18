@@ -22,6 +22,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
@@ -663,7 +664,7 @@ class KubernetesSystem(System):
         cmd = self.kubectl_cmd("cp", "-c", aiperf.container, pod_results_path, str(job.test_run.output_path))
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
         except Exception as e:
             logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
             return
@@ -766,40 +767,31 @@ class KubernetesSystem(System):
             self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
             self.delete_job(k_job.name, k_job.kind)
             return
-        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
-
-        tdef = cast(AIDynamoK8sTestDefinition, k_job.test_run.test)
-        if self._has_dynamo_driver(k_job):
-            if not k_job.cleanup_verified:
-                self.collect_driver_logs(k_job)
-                self.delete_owned_dgd(k_job)
+        if k_job.cleanup_verified:
             return
         try:
-            self.store_logs_for_job(
-                k_job.name,
-                k_job.test_run.output_path,
-                selector=self._owned_pod_selector(k_job),
-                container="main",
-                extra_containers=[tdef.cmd_args.aiperf.container],
-            )
+            self.collect_driver_logs(k_job)
         finally:
             self.delete_owned_dgd(k_job)
 
     def delete_owned_dgd(self, job: KubernetesJob) -> None:
-        """Delete an ai_dynamo_k8s DGD by UID precondition; never by name alone. 404 counts as deleted."""
-        if job.uid is None:
-            logging.warning(f"DynamoGraphDeployment '{job.name}' has no recorded UID; not deleting it.")
+        """Delete a recorded ai_dynamo_k8s DGD and verify graph and run-labeled pod absence."""
+        if not job.uid:
+            raise RuntimeError(f"DynamoGraphDeployment '{job.name}' has no recorded UID; cannot verify cleanup")
+        if job.cleanup_verified:
             return
-        if self._has_dynamo_driver(job):
-            if job.cleanup_verified:
-                return
+        request_timeout = kubernetes_request_timeout(LOST_CREATE_REQUEST_TIMEOUT)
+        try:
+            self.check_owned_dgd_identity(job, request_timeout, allow_deleting=True)
+        except lazy.k8s.client.ApiException as exc:
+            if exc.status != 404:
+                raise
+        else:
             self._delete_dgd_by_uid(
                 job.name, self._dgd_version(job.api_version), job.uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT
             )
-            self._wait_for_driver_cleanup(job)
-            job.cleanup_verified = True
-        else:
-            self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
+        self._wait_for_driver_cleanup(job)
+        job.cleanup_verified = True
         self._genai_perf_completed = False
 
     def _read_owned_dgd(self, job: KubernetesJob, timeout: tuple[float, float]) -> dict[str, Any]:
@@ -815,13 +807,16 @@ class KubernetesSystem(System):
             ),
         )
 
-    def check_owned_dgd_identity(self, job: KubernetesJob, timeout: tuple[float, float]) -> None:
+    def check_owned_dgd_identity(
+        self, job: KubernetesJob, timeout: tuple[float, float], *, allow_deleting: bool = False
+    ) -> None:
         """Require the live graph to match the identity recorded at admission."""
         meta = self._read_owned_dgd(job, timeout)["metadata"]
         if (
             meta.get("uid") != job.uid
+            or not job.run_id
             or (meta.get("labels") or {}).get(RUN_ID_LABEL) != job.run_id
-            or meta.get("deletionTimestamp")
+            or (not allow_deleting and meta.get("deletionTimestamp"))
         ):
             raise RuntimeError(f"DynamoGraphDeployment '{job.name}' no longer matches the created graph")
 
@@ -852,9 +847,31 @@ class KubernetesSystem(System):
 
     def collect_driver_logs(self, job: KubernetesJob) -> None:
         """Best effort snapshot of owned graph pod logs with a separate, bounded budget."""
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
         deadline = time.monotonic() + LOST_CREATE_REQUEST_TIMEOUT
-        output_dir = job.test_run.output_path / "driver-pods"
         try:
+            test = job.test_run.test
+            if isinstance(test, AIDynamoK8sTestDefinition) and test.cmd_args.driver is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                pods = self.core_v1.list_namespaced_pod(
+                    namespace=self.default_namespace,
+                    label_selector=self._owned_pod_selector(job),
+                    _request_timeout=kubernetes_request_timeout(remaining),
+                )
+                self._store_logs_for_pods(
+                    job.name,
+                    job.test_run.output_path,
+                    [pod.metadata.name for pod in pods.items],
+                    container="main",
+                    extra_containers=[test.cmd_args.aiperf.container],
+                    deadline=deadline,
+                )
+                return
+
+            output_dir = job.test_run.output_path / "driver-pods"
             pods = self.core_v1.list_namespaced_pod(
                 namespace=self.default_namespace,
                 label_selector=self._owned_pod_selector(job),
@@ -897,6 +914,7 @@ class KubernetesSystem(System):
                 logging.debug(f"DynamoGraphDeployment '{name}' (uid={uid}) already deleted.")
             elif e.status == 409:
                 logging.error(f"DynamoGraphDeployment '{name}' now has a different UID than {uid}; not deleting it.")
+                raise
             else:
                 raise
 
@@ -1012,10 +1030,9 @@ class KubernetesSystem(System):
         """
         Create an ai_dynamo_k8s DynamoGraphDeployment without touching any existing graph.
 
-        Unlike create_job, nothing is deleted before or after a failed create: a DGD that already exists
-        (409 AlreadyExists) fails the run. Once the create returns, any exception (including KeyboardInterrupt)
-        raised before this method returns deletes the new DGD by UID and re-raises; on_created runs right after the
-        create so the caller can persist the UID.
+        A DGD that already exists (409 AlreadyExists) fails the run. The caller's on_created callback must persist
+        the UID before any deletion can occur, including when the create response is lost. After it succeeds,
+        an exception waiting for observation triggers deletion by the recorded UID.
 
         Returns:
             dict[str, Any]: The create response, including metadata.uid.
@@ -1052,17 +1069,18 @@ class KubernetesSystem(System):
         created = cast(dict, created)
         logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata'].get('uid')}")
 
+        if on_created is not None:
+            on_created(created)
         try:
-            if on_created is not None:
-                on_created(created)
             self._wait_for_dgd_observable(name, version, timeout, interval, deadline)
         except BaseException:
-            try:
-                self._delete_dgd_by_uid(
-                    name, version, created["metadata"]["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT
-                )
-            except Exception:
-                logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
+            if on_created is not None:
+                try:
+                    self._delete_dgd_by_uid(
+                        name, version, created["metadata"]["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT
+                    )
+                except Exception:
+                    logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
             raise
         return created
 
@@ -1110,13 +1128,13 @@ class KubernetesSystem(System):
             return
 
         meta = existing.get("metadata", {})
-        if (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id or not meta.get("uid"):
+        if on_created is None or (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id or not meta.get("uid"):
             return
         try:
-            if on_created is not None:
-                on_created(existing)
+            on_created(existing)
         except Exception:
             logging.exception(f"on_created failed for DynamoGraphDeployment '{name}' (uid={meta['uid']})")
+            return
         try:
             self._delete_dgd_by_uid(name, version, meta["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT)
         except Exception:
@@ -1357,6 +1375,26 @@ class KubernetesSystem(System):
             pod_names = [p.metadata.name for p in pods.items]
         else:
             pod_names = self.get_pod_names_for_job(job_name)
+        self._store_logs_for_pods(
+            job_name, output_dir, pod_names, container=container, extra_containers=extra_containers
+        )
+
+    def _store_logs_for_pods(
+        self,
+        job_name: str,
+        output_dir: Path,
+        pod_names: list[str],
+        *,
+        container: str | None,
+        extra_containers: list[str] | None,
+        deadline: float | None = None,
+    ) -> None:
+        def request_kwargs() -> dict[str, Any] | None:
+            if deadline is None:
+                return {}
+            remaining = deadline - time.monotonic()
+            return {"_request_timeout": kubernetes_request_timeout(remaining)} if remaining > 0 else None
+
         if not pod_names:
             logging.debug(f"No pods found for job '{job_name}'")
             return
@@ -1365,12 +1403,16 @@ class KubernetesSystem(System):
 
         stdout_file_path = output_dir / "stdout.txt"
 
-        with stdout_file_path.open("w") as stdout_file:
+        with ExitStack() as files:
+            stdout_file = None
             for pod_name in pod_names:
+                read_kwargs = request_kwargs()
+                if read_kwargs is None:
+                    return
                 try:
                     log_kwargs = {"container": container} if container else {}
                     logs = self.core_v1.read_namespaced_pod_log(
-                        name=pod_name, namespace=self.default_namespace, **log_kwargs
+                        name=pod_name, namespace=self.default_namespace, **log_kwargs, **read_kwargs
                     )
 
                     log_file_path = output_dir / f"{pod_name}.txt"
@@ -1378,21 +1420,24 @@ class KubernetesSystem(System):
                         log_file.write(logs)
                     logging.debug(f"Logs for pod '{pod_name}' saved to '{log_file_path}'")
 
+                    # Keep any existing stdout until a main log has been read.
+                    stdout_file = stdout_file or files.enter_context(stdout_file_path.open("w"))
                     stdout_file.write(logs + "\n")
 
                 except lazy.k8s.client.ApiException as e:
                     logging.debug(f"Error retrieving logs for pod '{pod_name}': {e}")
 
                 for extra in extra_containers or []:
+                    read_kwargs = request_kwargs()
+                    if read_kwargs is None:
+                        return
                     try:
                         extra_logs = self.core_v1.read_namespaced_pod_log(
-                            name=pod_name, namespace=self.default_namespace, container=extra
+                            name=pod_name, namespace=self.default_namespace, container=extra, **read_kwargs
                         )
                         (output_dir / f"{pod_name}_{extra}.log").write_text(extra_logs)
                     except Exception as e:  # best effort: the pod may not have this container
                         logging.debug(f"No '{extra}' logs for pod '{pod_name}': {e}")
-
-        logging.debug(f"All logs concatenated and saved to '{stdout_file_path}'")
 
     def get_pod_names_for_job(self, job_name: str) -> List[str]:
         """
