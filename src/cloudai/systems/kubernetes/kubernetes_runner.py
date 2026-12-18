@@ -14,12 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import json
 import logging
 import time
 from typing import cast
 
 from cloudai.core import BaseJob, BaseRunner, JobStatusResult, TestRun
+from cloudai.models.output import Run, Status
+from cloudai.output import elapsed_seconds
 from cloudai.util import parse_time_limit
 
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
@@ -46,6 +49,29 @@ class KubernetesRunner(BaseRunner):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._deadlines: dict[TestRun, float] = {}
+        tests = self.test_scenario.test_runs
+        if len(tests) > 1 and any(_driver_test(tr) for tr in tests):
+            raise ValueError("A Kubernetes scenario with a Dynamo experiment driver must contain exactly one test")
+
+    def get_run_output(self, job: BaseJob, tr: TestRun, result: JobStatusResult | None = None) -> Run | None:
+        """Record the status and artifact path of a Dynamo experiment driver."""
+        if not _driver_test(tr):
+            return None
+        start = cast(KubernetesJob, job).start
+        finish = datetime.datetime.now(datetime.timezone.utc) if result is not None else None
+        status: Status = "running"
+        if result is not None:
+            status = "completed" if result.is_successful else "failed"
+        return Run(
+            path=str(tr.output_path.absolute()),
+            jobid=str(job.id),
+            status=status,
+            start=start,
+            finish=finish,
+            duration=elapsed_seconds(start, finish),
+            iteration=tr.current_iteration,
+            step=tr.step,
+        )
 
     def _submit_test(self, tr: TestRun) -> KubernetesJob:
         logging.info(f"Running test: {tr.name}")
@@ -77,6 +103,7 @@ class KubernetesRunner(BaseRunner):
             raise RuntimeError("ai_dynamo_k8s supports iterations = 1 only (the DGD delete is asynchronous).")
 
         deadline = None
+        start = None
         if _driver_test(tr):
             from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
@@ -88,6 +115,7 @@ class KubernetesRunner(BaseRunner):
             (tr.output_path / "driver").mkdir()
             assert tr.time_limit
             deadline = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
+            start = datetime.datetime.now(datetime.timezone.utc)
 
         def persist(created: dict) -> None:
             path = tr.output_path / CREATED_DGD_FILE_NAME
@@ -108,6 +136,7 @@ class KubernetesRunner(BaseRunner):
             api_version=api_version,
             uid=meta["uid"],
             run_id=job_spec["metadata"]["labels"][RUN_ID_LABEL],
+            start=start,
         )
         if deadline is not None:
             self._deadlines[tr] = deadline
@@ -163,7 +192,7 @@ class KubernetesRunner(BaseRunner):
                 system.delete_owned_dgd(job)
             except Exception:
                 logging.exception("Failed to clean up Dynamo experiment %s", job.name)
-            self.update_run_output(job, JobStatusResult(False, error_message=str(exc)))
+            self._record_driver_failure(job, exc)
             raise
         try:
             system.collect_driver_logs(job)
@@ -174,14 +203,25 @@ class KubernetesRunner(BaseRunner):
             with (tr.output_path / test.success_marker).open("x"):
                 pass
         except BaseException as exc:
-            self.update_run_output(job, JobStatusResult(False, error_message=str(exc)))
+            self._record_driver_failure(job, exc)
             raise
+
+    def _record_driver_failure(self, job: KubernetesJob, exc: BaseException) -> None:
+        message = f"{type(exc).__name__}: {exc}"
+        try:
+            (job.test_run.output_path / "driver" / "driver-error.txt").write_text(f"{message}\n", encoding="utf-8")
+        except OSError:
+            logging.exception("Failed to record Dynamo experiment error for %s", job.name)
+        self.update_run_output(job, JobStatusResult(False, error_message=message))
 
     def _enforce_time_limits(self) -> None:
         if self.mode != "run" or not self._deadlines:
             return
         now = time.monotonic()
         for job in list(self.jobs):
+            if _driver_test(job.test_run):
+                # The driver context checks the deadline before the callback and records any failure.
+                continue
             deadline = self._deadlines.get(job.test_run)
             if deadline is not None and now > deadline:
                 message = f"Job {job.id} for test {job.test_run.name} exceeded time_limit {job.test_run.time_limit}"

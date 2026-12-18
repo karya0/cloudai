@@ -910,8 +910,8 @@ class ExampleDriverArgs(BaseModel):
     count: int
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_inline_driver_runner(k8s_system: KubernetesSystem, tmp_path: Path, fails: bool) -> None:
+@pytest.fixture
+def driver_scenario(k8s_system: KubernetesSystem, tmp_path: Path) -> TestScenario:
     k8s_system.kube_context = "test-context"
     scenario_file = tmp_path / "scenario.toml"
     scenario_file.write_text(
@@ -930,20 +930,32 @@ driver = "dram_guard"
 count = 3
 '''
     )
+    with patch.object(ai_dynamo_k8s_module, "get_driver", return_value=Mock(DriverArgs=ExampleDriverArgs)):
+        return TestScenarioParser(scenario_file, k8s_system, {}, {}).parse()
+
+
+@pytest.mark.parametrize("failure", ["", "driver failure", "exceeded time_limit"])
+def test_inline_driver_runner(
+    k8s_system: KubernetesSystem, tmp_path: Path, driver_scenario: TestScenario, failure: str
+) -> None:
+    expired = failure == "exceeded time_limit"
     driver = Mock(DriverArgs=ExampleDriverArgs)
-    driver.run.side_effect = RuntimeError("driver failure") if fails else None
-    with patch.object(ai_dynamo_k8s_module, "get_driver", return_value=driver):
-        scenario = TestScenarioParser(scenario_file, k8s_system, {}, {}).parse()
-    runner = KubernetesRunner(mode="run", system=k8s_system, test_scenario=scenario, output_path=tmp_path / "run")
-    tr = scenario.test_runs[0]
+    if failure and not expired:
+        driver.run.side_effect = RuntimeError(failure)
+    runner = KubernetesRunner(
+        mode="run", system=k8s_system, test_scenario=driver_scenario, output_path=tmp_path / "run"
+    )
+    tr = driver_scenario.test_runs[0]
     api = k8s_system.custom_objects_api
+    report = runner.scenario_root / "experiment.json"
 
     def fake_create(spec: dict, on_created: Callable[[dict], None], deadline: float) -> dict:
         assert deadline > time.monotonic()
         created = created_response()
         created["metadata"]["labels"] = spec["metadata"]["labels"]
         on_created(created)
-        get_dgd.side_effect = [created, client.ApiException(status=404)]
+        missing = client.ApiException(status=404)
+        get_dgd.side_effect = [missing] if expired else [created, missing]
         return created
 
     with (
@@ -955,24 +967,55 @@ count = 3
         patch("cloudai.workloads.ai_dynamo_k8s.drivers.get_driver", return_value=driver),
     ):
         runner.submit_test(tr)
-        if fails:
-            with pytest.raises(RuntimeError, match="driver failure"):
+        assert json.loads(report.read_text())["tests"][0]["runs"][0]["status"] == "running"
+        if expired:
+            runner._deadlines[tr] = time.monotonic() - 1
+        if failure:
+            with pytest.raises(TimeoutError if expired else RuntimeError, match=failure):
                 runner.monitor_jobs()
         else:
             assert runner.monitor_jobs() == 1
             assert runner.monitor_jobs() == 0
 
     aiperf.assert_not_called()
-    driver.run.assert_called_once()
-    ctx, args = driver.run.call_args.args
-    assert isinstance(ctx, DriverContext)
-    assert args.count == 3
-    assert (ctx.name, ctx.uid, ctx.namespace, ctx.kube_context) == ("my-graph", UID, "test-namespace", "test-context")
-    assert ctx.output_dir == tr.output_path / "driver"
-    assert (tr.output_path / "success-marker.txt").exists() is (not fails)
-    assert get_dgd.call_count == 2
+    if expired:
+        driver.run.assert_not_called()
+    else:
+        driver.run.assert_called_once()
+        ctx, args = driver.run.call_args.args
+        assert isinstance(ctx, DriverContext)
+        assert args.count == 3
+        assert (ctx.name, ctx.uid, ctx.namespace, ctx.kube_context) == (
+            "my-graph",
+            UID,
+            "test-namespace",
+            "test-context",
+        )
+        assert ctx.output_dir == tr.output_path / "driver"
+    assert (tr.output_path / "success-marker.txt").exists() is (not failure)
+    assert get_dgd.call_count == (1 if expired else 2)
     delete_dgd.assert_called_once()
     assert delete_dgd.call_args.kwargs["body"].preconditions.uid == UID
+    saved_test = json.loads(report.read_text())["tests"][0]
+    assert saved_test["status"] == ("failed" if failure else "completed")
+    (saved_run,) = saved_test["runs"]
+    assert saved_run["status"] == saved_test["status"]
+    assert saved_run["jobid"] == "my-graph"
+    assert saved_run["path"] == str(tr.output_path)
+    assert saved_run["duration"] >= 0
+    error_path = tr.output_path / "driver" / "driver-error.txt"
+    if failure:
+        assert failure in error_path.read_text()
+    else:
+        assert not error_path.exists()
+
+
+def test_driver_scenario_rejects_other_tests(
+    k8s_system: KubernetesSystem, tmp_path: Path, driver_scenario: TestScenario, owned_tr: TestRun
+) -> None:
+    driver_scenario.test_runs.append(owned_tr)
+    with pytest.raises(ValueError, match="must contain exactly one test"):
+        KubernetesRunner(mode="run", system=k8s_system, test_scenario=driver_scenario, output_path=tmp_path)
 
 
 class TestReapOwnedJobs:

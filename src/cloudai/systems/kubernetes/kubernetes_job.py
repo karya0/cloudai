@@ -15,6 +15,7 @@
 # limitations under the License.
 
 
+import datetime
 from dataclasses import dataclass
 
 from cloudai.core import BaseJob
@@ -33,3 +34,4 @@ class KubernetesJob(BaseJob):
     run_id: str | None = None  # per-run label value stamped on an owned DGD and its pods
     driver_started: bool = False
     cleanup_verified: bool = False
+    start: datetime.datetime | None = None
