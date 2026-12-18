@@ -27,6 +27,9 @@ navigation:
   - page: Run on Kubernetes
     path: ../doc/guides/kubernetes.mdx
     slug: guides/kubernetes
+  - page: Run a Dynamo experiment driver
+    path: ../doc/guides/dynamo-kubernetes-drivers.mdx
+    slug: guides/dynamo-kubernetes-drivers
   - page: Compose a scenario
     path: ../doc/guides/scenarios.mdx
     slug: guides/scenarios

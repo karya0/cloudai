@@ -1,0 +1,100 @@
+<Anchor id="run-a-dynamo-experiment-driver" />
+
+Run a staged Dynamo experiment with `AIDynamoK8s` and a bundled Python driver. One scenario TOML selects the driver and its parameters. Reuse a local Kubernetes system TOML and native `DynamoGraphDeployment` (DGD) YAML across scenarios. Omit `driver` to run the standard AIPerf benchmark.
+
+## Prepare a local system profile
+
+Follow [Run on Kubernetes](/guides/kubernetes#prepare-cluster-access) to install the client tools and prepare cluster access. Use an existing namespace with the Dynamo operator, compatible CRDs, GPU capacity, and access to the images and model weights in the DGD. Save `kubernetes.toml` locally with your kubeconfig path, context, namespace, and node GPU count.
+
+```toml
+name = "experiment-cluster"
+scheduler = "kubernetes"
+kube_config_path = "/absolute/path/to/kubeconfig"
+kube_context = "experiment-context"
+default_namespace = "cloudai-experiments"
+gpus_per_node = 8
+install_path = "./install"
+output_path = "./results"
+```
+
+For a Teleport cluster, install `tsh` on the CloudAI host and authenticate there. Substitute your own Teleport proxy and cluster in this example.
+
+```bash
+tsh login --proxy=teleport.example.com
+tsh kube login experiment-cluster
+tsh status
+```
+
+Use the kubeconfig file updated by `tsh kube login` and the context that it selected. The Kubernetes CLI's `config current-context` subcommand prints the selected context. Keep those credentials local. Check that the session lasts through the scenario's `time_limit` plus a few minutes for cleanup. Reauthenticate before starting if the remaining session is too short. CloudAI uses the specified file and context for its Python API clients and Kubernetes CLI calls. If the context uses an exec credential provider, make that executable available to the CloudAI process and complete any interactive login beforehand.
+
+Check access to the target DGD API and validate permissions using `auth can-i` with the same file, context, and namespace. CloudAI needs DGD `create`, `get`, and `delete`. Drivers need pod `get` and `list`, `pods/log` and `pods/exec` access, and `get` on their namespaced ownership chain. Depending on the deployment, owner objects can include Dynamo component deployments, Grove PodCliques and PodCliqueSets, or Kubernetes Deployments and ReplicaSets.
+
+## Define and preview the experiment
+
+Save the following as `dram-guard-one-loss.toml`. Point `dgd_template` at a reviewed local YAML with the driver prerequisites in the next section. Use a unique lowercase `dgd_name` for each invocation. Leaving deployment overrides out of `[Tests.cmd_args]` keeps the template's images, model settings, topology, and placement.
+
+```toml
+name = "dram-guard-one-loss"
+
+[[Tests]]
+id = "one-loss"
+name = "dram-guard-one-loss"
+description = "Seed a Guard and replace one worker"
+test_template_name = "AIDynamoK8s"
+num_nodes = 1
+time_limit = "00:30:00"
+
+[Tests.cmd_args]
+dgd_template = "/absolute/path/to/standalone-guard.yaml"
+dgd_name = "dram-guard-one-loss-001"
+driver = "dram_guard"
+
+[Tests.cmd_args.driver_args]
+model = "Qwen/Qwen3-0.6B"
+frontend_component = "Frontend"
+worker_component = "worker"
+warmup_requests = 36
+```
+
+Preview the configuration and inspect `deployment.yaml` and `test-run.toml` under the printed results directory. Check images, names, GPU requests, placement, mounts, and driver arguments. The preview validates the scenario and renders the DGD. Cluster admission and runtime behavior require separate verification.
+
+```bash
+cloudai dry-run --system-config kubernetes.toml --test-scenario dram-guard-one-loss.toml
+```
+
+Run the scenario after confirming access, resources, and placement. Each case uses one iteration and a positive `time_limit`.
+
+```bash
+cloudai run --system-config kubernetes.toml --test-scenario dram-guard-one-loss.toml
+```
+
+## Choose a driver and prepare its graph
+
+Both drivers use a native `nvidia.com/v1beta1` DGD and expect one live pod per active component. Supply images, model assets, ports, mounts, placement, and runtime settings in the local template.
+
+| Driver | Template and access requirements | Experiment sequence |
+| --- | --- | --- |
+| `dram_guard` | A persistent `Frontend` with the standalone Guard behind the bootstrap barrier, and one worker that can become ready while the barrier is closed. Enable CPU KV event capture and the KV state agent. Allow `get` on Dynamo WorkerMetadata and `delete` on the experiment's worker pod. | Bind the first worker and publish GO, capture native CPU KV events, seed the Guard, replace the worker once, and collect isolated warm and cold probes. |
+| `gaas` | A singleton frontend with a local streaming chat endpoint, a producer worker at one replica, and a consumer worker at zero. Provision one isolated Guard reachable by both workers. Allow `patch` on the DGD. | Drive traffic through the producer, start the consumer, scale the producer to zero, wait for Guard promotion evidence, and replay traffic through the consumer. |
+
+For DRAM Guard, the frontend's `main` and `kvcr-service` containers share `/guard-bootstrap`. They consume the published `ready/` configuration and GO marker before the frontend becomes ready. Project `POD_UID`, `POD_NAMESPACE`, and `GRAPH_LABEL` into the frontend `main`, and `POD_UID` into `kvcr-service`. The Guard exposes control port 23380 and writes `/dram-guard/inventory.jsonl` and `/guard-residency/residency.json`. The worker uses Grove slot zero, control port 23280, a literal `KVCR_COMPATIBILITY_DIGEST`, and `main`, `kv-state-agent`, and `seed-client` containers. The worker's `main` and `seed-client` need the projected pod UID. The seed client needs Python with the Dynamo runtime, vLLM's KV event decoder, `msgspec`, and ZeroMQ. It drives traffic directly to the stable frontend pod. Both worker generations must use compatible runtime settings and reach the same Guard. Match the component names, frontend and metrics ports, and block size to the template.
+
+For GaaS, use the same inline scenario shape with `driver = "gaas"`. Set `producer`, `consumer`, `guard_selector`, `model`, and `prompt` in `[Tests.cmd_args.driver_args]`. Use the served model ID and a synthetic prompt long enough to fill the configured cache blocks. The frontend `main` container needs Python 3. `guard_selector` must identify exactly one ready Guard in the scenario namespace. Place both workers and the Guard on the same node with capacity for both workers during the handoff. The workers must log claims for distinct slots in the same tenant and lineage. Match the lineage to `dgd_name` and the producer slot to `guard_index`. The driver checks the Guard logs for a fresh promotion and serving event for that slot, so synchronize the host and node clocks. The cluster's existing deployment process owns the lifecycle of the separate Guard.
+
+## Read results and check cleanup
+
+`created-dgd.json` records the create response with the DGD name, namespace, and UID. The deployment YAML includes the label `cloudai.nvidia.com/run-id`. Driver evidence is in `driver/` under the case output. Available graph container logs go into `driver-pods/`. See [Read results and generate reports](/reporting) for CloudAI's scenario results.
+
+DRAM Guard records bootstrap and pod identity, native events, seed and inventory evidence, and warm and cold probes. Its `dram-guard-result.json` lists the missing joins and measurements for the four research claims. GaaS records the handoff mutations, worker identities, Guard promotion, and request measurements in `driver/gaas/`. Its `summary.json` marks cache survival as partial pending pool-generation evidence and leaves Guard service, consumer reuse, and latency improvement open. Completion records that the configured driver and its lifecycle finished. Use native attribution and appropriate controls and request populations for research conclusions.
+
+CloudAI requests deletion of the original DGD with its UID as a precondition and checks for absence of the graph and its run-labeled pods. If the process exits before cleanup is verified or loses access, renew authentication and inspect the recorded UID and run ID against the pinned cluster and namespace. Follow your cluster's recovery procedure for that UID. Keep partial artifacts and record any outstanding resources before another attempt.
+
+## Driver lifecycle and contract
+
+CloudAI validates typed driver arguments, renders the graph, creates it without replacing existing resources, and saves the returned identity. It invokes the bundled `run(ctx, args)` once in the CloudAI process after creation is observable and the UID and run ID are confirmed. The driver owns readiness and sequencing. This allows it to signal bootstrap before the full graph becomes ready. It writes evidence as each phase completes and raises on a failed prerequisite or operation.
+
+The context carries the graph's name, UID, namespace, API version, and run ID, plus the pinned Kubernetes clients, kubeconfig and context, output directory, and monotonic deadline. Use `ctx.timeout()` for API and subprocess timeouts and poll delays. Check the recorded graph and controller UIDs before operating on a pod, use a UID precondition for deletion, and check the graph's resource version when patching.
+
+The deadline starts before create. It is cooperative and depends on bounded operations reaching a timeout or cancellation check. CloudAI attempts bounded log collection and UID-fenced cleanup on errors and interrupts it can handle. Cleanup has a separate time budget. Process loss, an unavailable API, or expired credentials can leave resources that require recovery. Drivers use ordinary Python control flow under CloudAI's lifecycle and require neither a workflow service nor a host wrapper.
+
+To validate a driver, check that preview renders the native topology and rejects invalid arguments. Exercise the sequence with fake Kubernetes and traffic clients, then inject identity changes, operation failures, an expired deadline, and cancellation. Check that partial evidence survives failure, deletes stay bound to the recorded UID, and cases without a driver retain their AIPerf behavior. A live acceptance run additionally verifies both client paths under the pinned kubeconfig, the expected pod transitions, and graph and pod absence after cleanup.
