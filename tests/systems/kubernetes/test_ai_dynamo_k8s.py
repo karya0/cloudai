@@ -1010,6 +1010,38 @@ def test_inline_driver_runner(
         assert not error_path.exists()
 
 
+def test_driver_reports_failed_observation_after_create(
+    k8s_system: KubernetesSystem, tmp_path: Path, driver_scenario: TestScenario
+) -> None:
+    runner = KubernetesRunner(
+        mode="run", system=k8s_system, test_scenario=driver_scenario, output_path=tmp_path / "run"
+    )
+    tr = driver_scenario.test_runs[0]
+    api = k8s_system.custom_objects_api
+    error = TimeoutError("DynamoGraphDeployment 'my-graph' was not observable")
+    with (
+        patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+        patch.object(KubernetesSystem, "_wait_for_dgd_observable", side_effect=error),
+        patch.object(api, "delete_namespaced_custom_object") as delete_dgd,
+        pytest.raises(TimeoutError) as raised,
+    ):
+        runner.submit_test(tr)
+
+    assert raised.value is error
+    assert not runner.jobs
+    delete_dgd.assert_called_once()
+    assert delete_dgd.call_args.kwargs["body"].preconditions.uid == UID
+    assert json.loads((tr.output_path / "created-dgd.json").read_text())["metadata"]["uid"] == UID
+    assert (tr.output_path / "driver" / "driver-error.txt").read_text() == f"TimeoutError: {error}\n"
+    assert not (tr.output_path / "success-marker.txt").exists()
+    report = json.loads((runner.scenario_root / "experiment.json").read_text())
+    (saved_test,) = report["tests"]
+    (saved_run,) = saved_test["runs"]
+    assert saved_test["status"] == saved_run["status"] == "failed"
+    assert saved_run["jobid"] == "my-graph"
+    assert saved_run["path"] == str(tr.output_path)
+
+
 def test_driver_scenario_rejects_other_tests(
     k8s_system: KubernetesSystem, tmp_path: Path, driver_scenario: TestScenario, owned_tr: TestRun
 ) -> None:

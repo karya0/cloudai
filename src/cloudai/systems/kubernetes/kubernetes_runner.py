@@ -18,6 +18,7 @@ import datetime
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import cast
 
 from cloudai.core import BaseJob, BaseRunner, JobStatusResult, TestRun
@@ -117,32 +118,50 @@ class KubernetesRunner(BaseRunner):
             deadline = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
             start = datetime.datetime.now(datetime.timezone.utc)
 
+        def make_job(created: dict) -> KubernetesJob:
+            meta = created["metadata"]
+            return KubernetesJob(
+                tr,
+                id=meta["name"],
+                name=meta["name"],
+                kind=job_kind,
+                api_version=api_version,
+                uid=meta["uid"],
+                run_id=job_spec["metadata"]["labels"][RUN_ID_LABEL],
+                start=start,
+            )
+
+        created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job)
+        if deadline is not None:
+            self._deadlines[tr] = deadline
+        elif tr.time_limit:
+            self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
+        return make_job(created)
+
+    def _create_dgd_and_record_failure(
+        self, tr: TestRun, job_spec: dict, deadline: float | None, make_job: Callable[[dict], KubernetesJob]
+    ) -> dict:
+        k8s_system = cast(KubernetesSystem, self.system)
+        accepted_job: KubernetesJob | None = None
+
         def persist(created: dict) -> None:
+            nonlocal accepted_job
+            if deadline is not None:
+                accepted_job = make_job(created)
             path = tr.output_path / CREATED_DGD_FILE_NAME
             tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(created, indent=2, default=str))
             tmp.replace(path)
 
-        if deadline is None:
-            created = k8s_system.create_owned_dgd(job_spec, on_created=persist)
-        else:
-            created = k8s_system.create_owned_dgd(job_spec, on_created=persist, deadline=deadline)
-        meta = created["metadata"]
-        job = KubernetesJob(
-            tr,
-            id=meta["name"],
-            name=meta["name"],
-            kind=job_kind,
-            api_version=api_version,
-            uid=meta["uid"],
-            run_id=job_spec["metadata"]["labels"][RUN_ID_LABEL],
-            start=start,
-        )
-        if deadline is not None:
-            self._deadlines[tr] = deadline
-        elif tr.time_limit:
-            self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
-        return job
+        try:
+            if deadline is None:
+                return k8s_system.create_owned_dgd(job_spec, on_created=persist)
+            return k8s_system.create_owned_dgd(job_spec, on_created=persist, deadline=deadline)
+        except BaseException as exc:
+            if accepted_job is not None:
+                # create_owned_dgd already handles UID-fenced cleanup on this path.
+                self._record_driver_failure(accepted_job, exc)
+            raise
 
     def monitor_jobs(self) -> int:
         self._enforce_time_limits()
@@ -210,9 +229,12 @@ class KubernetesRunner(BaseRunner):
         message = f"{type(exc).__name__}: {exc}"
         try:
             (job.test_run.output_path / "driver" / "driver-error.txt").write_text(f"{message}\n", encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             logging.exception("Failed to record Dynamo experiment error for %s", job.name)
-        self.update_run_output(job, JobStatusResult(False, error_message=message))
+        try:
+            self.update_run_output(job, JobStatusResult(False, error_message=message))
+        except Exception:
+            logging.exception("Failed to publish Dynamo experiment error for %s", job.name)
 
     def _enforce_time_limits(self) -> None:
         if self.mode != "run" or not self._deadlines:
