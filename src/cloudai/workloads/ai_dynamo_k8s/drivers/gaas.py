@@ -81,11 +81,14 @@ class DriverArgs(BaseModel):
 # Run the HTTP client beside the routed endpoint. The wall times exclude kubectl exec overhead.
 _PROBE = """\
 import json
+import os
 import sys
 import time
 import urllib.request
 
-port, model, prompt, max_tokens, timeout = sys.argv[1:]
+uid, port, model, prompt, max_tokens, timeout = sys.argv[1:]
+if os.environ.get("POD_UID") != uid:
+    sys.exit("Pod UID changed before exec")
 payload = {
     "model": model, "messages": [{"role": "user", "content": prompt}],
     "max_tokens": int(max_tokens), "temperature": 0,
@@ -194,6 +197,9 @@ def _components(graph: dict[str, Any], args: DriverArgs, producer: int, consumer
         expected_type = "frontend" if name == args.frontend else "worker"
         if by_name[name].get("type") != expected_type:
             raise RuntimeError(f"DGD component {name!r} must have type {expected_type!r}")
+    for name, component in by_name.items():
+        if name not in (args.producer, args.consumer, args.frontend) and component.get("replicas") != 0:
+            raise RuntimeError(f"Unexpected active DGD component {name!r} in isolated GaaS handoff")
     return components
 
 
@@ -248,14 +254,26 @@ def _set_replicas(
 
 
 def _run_traffic(
-    ctx: DriverContext, args: DriverArgs, frontend: V1Pod, output: Path, phase: str
+    ctx: DriverContext, args: DriverArgs, frontend: V1Pod, worker: V1Pod, output: Path, phase: str
 ) -> list[dict[str, Any]]:
+    warming = phase == "warm"
+    replicas = (1, 0) if warming else (0, 1)
+    active = args.producer if warming else args.consumer
+    inactive = args.consumer if warming else args.producer
+
+    def check_route() -> None:
+        _components(owned_graph(ctx), args, *replicas)
+        if list_pods(ctx, inactive):
+            raise RuntimeError(f"Inactive GaaS component {inactive!r} still has pods")
+        _require_stable(ctx, worker, active)
+        _require_stable(ctx, frontend, args.frontend)
+
     rows = []
     prefix = (args.prompt + "\n") * args.prompt_repetitions
     with (output / f"{phase}-requests.jsonl").open("x", encoding="utf-8") as artifact:
         for index in range(args.requests):
             try:
-                require_same_pod(ctx, frontend, args.frontend)
+                check_route()
                 timeout = ctx.timeout(args.request_timeout_seconds)
                 stdout = kubectl(
                     ctx,
@@ -267,6 +285,7 @@ def _run_traffic(
                     "python3",
                     "-c",
                     _PROBE,
+                    frontend.metadata.uid,
                     str(args.frontend_port),
                     args.model,
                     f"{prefix}Request {index + 1}",
@@ -274,6 +293,7 @@ def _run_traffic(
                     str(timeout),
                     max_seconds=timeout,
                 )
+                check_route()
                 row = {"status": "completed", "request": index + 1, **json.loads(stdout)}
             except Exception as error:
                 failure = {"status": "failed", "request": index + 1, "error": type(error).__name__}
@@ -361,7 +381,7 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
             "frontend": _pod_identity(frontend),
         },
     )
-    warm = _run_traffic(ctx, args, frontend, output, "warm")
+    warm = _run_traffic(ctx, args, frontend, producer, output, "warm")
     _require_stable(ctx, producer, args.producer)
     _set_replicas(ctx, args, output, args.consumer, (1, 0), 1)
     consumer = wait_for_pod(ctx, args.consumer)
@@ -434,7 +454,7 @@ def _fault_and_measure(
     _wait_for_promotion(ctx, args, guard, baseline, output, slot, fault_started)
     for name, pod in ((args.consumer, consumer), (args.frontend, frontend)):
         _require_stable(ctx, pod, name)
-    measure = _run_traffic(ctx, args, frontend, output, "measure")
+    measure = _run_traffic(ctx, args, frontend, consumer, output, "measure")
     _components(owned_graph(ctx), args, 0, 1)
     if list_pods(ctx, args.producer):
         raise RuntimeError("Producer reappeared during measurement")

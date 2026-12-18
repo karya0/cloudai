@@ -97,6 +97,11 @@ def test_scale_requires_expected_topology_and_sends_fenced_patch(
         gaas._set_replicas(ctx, args, tmp_path, "B", (1, 0), 1)
     kube.assert_not_called()
     components[2]["replicas"] = 0
+    components.append({"name": "C", "replicas": 1, "type": "worker"})
+    with pytest.raises(RuntimeError, match="Unexpected active DGD component 'C'"):
+        gaas._set_replicas(ctx, args, tmp_path, "B", (1, 0), 1)
+    kube.assert_not_called()
+    components.pop()
 
     gaas._set_replicas(ctx, args, tmp_path, "B", (1, 0), 1)
     call = kube.call_args.args
@@ -109,6 +114,34 @@ def test_scale_requires_expected_topology_and_sends_fenced_patch(
     ]
     assert (tmp_path / "scale-B-1.intent.json").is_file()
     assert (tmp_path / "scale-B-1.result.json").is_file()
+
+
+def test_measurement_rejects_consumer_replaced_during_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = Mock()
+    args = gaas.DriverArgs.model_validate({**ARGS, "requests": 1})
+    frontend = SimpleNamespace(metadata=SimpleNamespace(name="frontend", uid="frontend-uid"))
+    consumer = SimpleNamespace(metadata=SimpleNamespace(name="consumer", uid="consumer-uid"))
+    graph = {
+        "spec": {
+            "components": [
+                {"name": "Frontend", "replicas": 1, "type": "frontend"},
+                {"name": "A", "replicas": 0, "type": "worker"},
+                {"name": "B", "replicas": 1, "type": "worker"},
+            ]
+        }
+    }
+    monkeypatch.setattr(gaas, "owned_graph", Mock(return_value=graph))
+    monkeypatch.setattr(gaas, "list_pods", Mock(return_value=[]))
+    stable = Mock(side_effect=[consumer, frontend, RuntimeError("Consumer changed")])
+    monkeypatch.setattr(gaas, "_require_stable", stable)
+    kube = Mock(return_value="{}")
+    monkeypatch.setattr(gaas, "kubectl", kube)
+
+    with pytest.raises(RuntimeError, match="Consumer changed"):
+        gaas._run_traffic(ctx, args, frontend, consumer, tmp_path, "measure")
+    assert "frontend-uid" in kube.call_args.args
+    assert stable.call_args.args == (ctx, consumer, args.consumer)
+    assert json.loads((tmp_path / "measure-requests.jsonl").read_text())["status"] == "failed"
 
 
 def test_driver_arguments_reject_same_component() -> None:
