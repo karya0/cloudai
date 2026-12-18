@@ -46,6 +46,7 @@ from cloudai.core import (
 from cloudai.models.scenario import ReportConfig
 from cloudai.models.workload import TestDefinition
 from cloudai.parser import HOOK_ROOT
+from cloudai.reporter import JUnitReporter, StatusReporter, TarballReporter
 from cloudai.systems.slurm import SingleSbatchRunner, SlurmSystem
 from cloudai.test_parser import TestConfigFailure, failure_declaring, load_test_toml_file
 from cloudai.toml_utils import format_toml_decode_error
@@ -197,6 +198,8 @@ def generate_reports(
     test_scenario: TestScenario,
     result_dir: Path,
     error: BaseException | None = None,
+    *,
+    dry_run: bool = False,
 ) -> None:
     registry = Registry()
 
@@ -204,6 +207,9 @@ def generate_reports(
         _record_run_failure(result_dir, error)
 
     for name, reporter_class in registry.ordered_scenario_reports():
+        if dry_run and reporter_class in (StatusReporter, JUnitReporter, TarballReporter):
+            logging.debug(f"Skipping execution report '{name}' in dry-run.")
+            continue
         logging.debug(f"Generating report '{name}' ({reporter_class.__name__})")
 
         cfg = registry.report_configs.get(name, ReportConfig(enable=False))
@@ -308,6 +314,8 @@ def execute_experiment(
     """Install prerequisites, execute the scenario, and finalize its output."""
     system = runner.runner.system
     scenario = runner.runner.test_scenario
+    has_dse = any(tr.is_dse_job for tr in scenario.test_runs)
+    single_sbatch = isinstance(runner.runner, SingleSbatchRunner)
     successful = False
     try:
         runner.runner.experiment_output.write()
@@ -322,8 +330,7 @@ def execute_experiment(
 
         logging.info(scenario.pretty_print())
         logging.info(f"Scenario results will be stored at: {runner.runner.scenario_root}")
-        has_dse = any(tr.is_dse_job for tr in scenario.test_runs)
-        if isinstance(runner.runner, SingleSbatchRunner) or not has_dse:
+        if single_sbatch or not has_dse:
             successful = runner.run()
         elif all(tr.is_dse_job for tr in scenario.test_runs):
             successful = handle_dse_job(runner) == 0
@@ -333,7 +340,12 @@ def execute_experiment(
     finally:
         _reap_owned_jobs(runner.runner)
         runner.runner.finish_output(successful)
-        generate_reports(system, scenario, runner.runner.scenario_root)
+        generate_reports(
+            system,
+            scenario,
+            runner.runner.scenario_root,
+            dry_run=runner.runner.mode == "dry-run" and (single_sbatch or not has_dse),
+        )
 
 
 def _reap_owned_jobs(runner: BaseRunner) -> None:

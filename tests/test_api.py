@@ -203,6 +203,26 @@ def test_run_experiment(
         assert archived.finish is not None
 
 
+def test_dry_run_skips_execution_reports(
+    system_config: pathlib.Path, scenario_config: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenario = toml.loads(scenario_config.read_text())
+    scenario["reports"] = {"junit": {"enable": True}}
+    scenario_config.write_text(toml.dumps(scenario))
+    monkeypatch.setattr(
+        SleepTestDefinition, "was_run_successful", lambda *_: pytest.fail("Dry-run cannot check workload results")
+    )
+
+    experiment = cloudai.api.run_experiment(scenario_config, system_config, mode="dry-run")
+
+    results = pathlib.Path(experiment.path)
+    assert experiment.status == "completed"
+    assert (results / "experiment.json").is_file()
+    assert not (results / f"{experiment.name}.html").exists()
+    assert not (results / "junit.xml").exists()
+    assert not pathlib.Path(f"{results}.tgz").exists()
+
+
 def test_run_experiment_rejects_single_sbatch_for_standalone(
     system_config: pathlib.Path,
     scenario_config: pathlib.Path,

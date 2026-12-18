@@ -46,7 +46,8 @@ CloudAI writes `experiment.json` in each scenario's results directory.
 - Older files or failed username lookups have an empty `user`; lookup failures log a warning.
 - Timestamps use UTC; durations use seconds. Unknown timestamps are `null`.
 - `unknown` status means the outcome could not be determined.
-- Dry runs record scenario and case details without launching workloads.
+- Ordinary dry runs record scenario and case details without launching workloads. They skip the built-in status,
+  JUnit, and failed-run archive reporters, which need execution results.
 
 Live `runs` status tracking:
 
