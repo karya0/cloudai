@@ -6,6 +6,7 @@ name = "dram-guard-one-loss"
 [[Tests]]
 id = "dram-guard"
 name = "DRAM Guard one worker loss"
+description = "Seed the Guard, replace its worker once, and collect warm and cold probes"
 test_template_name = "AIDynamoK8s"
 time_limit = "00:35:00"
 

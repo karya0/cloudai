@@ -26,7 +26,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from cloudai.core import TestRun
+from cloudai.core import TestRun, TestScenarioParser
 from cloudai.systems.kubernetes import KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.workloads.ai_dynamo_k8s import (
@@ -38,6 +38,7 @@ from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_modul
 from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import aiperf_run_problem
 
 TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
+SCENARIOS = Path("conf/experimental/ai_dynamo_k8s/test_scenario")
 
 
 def make_tdef(**overrides: Any) -> AIDynamoK8sTestDefinition:
@@ -99,6 +100,60 @@ def test_run_id_label_on_dgd_and_every_pod_template(k8s_system: KubernetesSystem
     for comp in first["spec"]["components"]:
         assert comp["podTemplate"]["metadata"]["labels"][RUN_ID_LABEL] == run_id
     assert second["metadata"]["labels"][RUN_ID_LABEL] != run_id
+
+
+@pytest.mark.parametrize(
+    ("scenario_name", "template_name", "driver", "graph_name", "workers"),
+    [
+        ("dram_guard_one_loss", "standalone-guard", "dram_guard", "dram-guard-poc", {"worker": 1}),
+        ("gaas_handoff", "gaas_handoff", "gaas", "gaas-handoff", {"VllmWorkerA": 1, "VllmWorkerB": 0}),
+    ],
+)
+def test_native_driver_example_scenario_renders_graph(
+    k8s_system: KubernetesSystem,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario_name: str,
+    template_name: str,
+    driver: str,
+    graph_name: str,
+    workers: dict[str, int],
+) -> None:
+    scenario_path = (SCENARIOS / f"{scenario_name}.toml").resolve()
+    monkeypatch.chdir(tmp_path)
+    template_path = Path("local") / f"{template_name}.yaml"
+    template_path.parent.mkdir()
+    template = {
+        "apiVersion": "nvidia.com/v1beta1",
+        "kind": "DynamoGraphDeployment",
+        "metadata": {"name": "template-graph"},
+        "spec": {
+            "components": [
+                {
+                    "name": name,
+                    "type": "frontend" if name == "Frontend" else "worker",
+                    "replicas": replicas,
+                    "podTemplate": {
+                        "metadata": {"labels": {"app": name}},
+                        "spec": {"containers": [{"name": "main", "image": "example.com/dynamo:test"}]},
+                    },
+                }
+                for name, replicas in {"Frontend": 1, **workers}.items()
+            ]
+        },
+    }
+    template_path.write_text(yaml.safe_dump(template))
+
+    scenario = TestScenarioParser(scenario_path, k8s_system, {}, {}).parse()
+    tr = scenario.test_runs[0]
+    assert isinstance(tr.test, AIDynamoK8sTestDefinition)
+    assert tr.test.cmd_args.driver == driver
+    tr.output_path = tmp_path / "output"
+    deployment = json_gen_for(k8s_system, tr, tr.test).gen_json()
+
+    strip_run_id(deployment)
+    template["metadata"]["name"] = graph_name
+    assert deployment == template
 
 
 def test_golden_only_overrides_change(k8s_system: KubernetesSystem, base_tr: TestRun, template: dict) -> None:
