@@ -39,6 +39,7 @@ DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
 LOST_CREATE_POLL_WINDOW = 60
 LOST_CREATE_POLL_INTERVAL = 3
 LOST_CREATE_REQUEST_TIMEOUT = 10
+DRIVER_CLEANUP_TIMEOUT = 60
 
 
 class KubernetesSystem(System):
@@ -79,14 +80,12 @@ class KubernetesSystem(System):
 
     def model_post_init(self, _context: Any = None) -> None:
         """Initialize the KubernetesSystem instance."""
-        kube_config_path = self.kube_config_path
-        if not kube_config_path.is_file():
+        kube_config_path = self.kube_config_path.expanduser()
+        if not self.kube_context and not kube_config_path.is_file():
             home_directory = Path.home()
             kube_config_path = home_directory / ".kube" / "config"
-        else:
-            kube_config_path = kube_config_path.resolve()
 
-        if not kube_config_path.exists():
+        if not kube_config_path.is_file():
             error_message = (
                 f"Kube config file '{kube_config_path}' not found. This file is required to configure the "
                 f"Kubernetes environment. Please verify that the file exists at the specified path."
@@ -95,16 +94,21 @@ class KubernetesSystem(System):
             raise FileNotFoundError(error_message)
 
         # Instantiate Kubernetes APIs
+        kube_config_path = kube_config_path.resolve()
         logging.debug(f"Loading kube config from: {kube_config_path}")
         self._kube_config_file = kube_config_path
+        configuration = lazy.k8s.client.Configuration()
         if self.kube_context:
-            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), context=self.kube_context)
+            lazy.k8s.config.load_kube_config(
+                config_file=str(kube_config_path), context=self.kube_context, client_configuration=configuration
+            )
         else:
-            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path))
+            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
 
-        self._core_v1 = lazy.k8s.client.CoreV1Api()
-        self._batch_v1 = lazy.k8s.client.BatchV1Api()
-        self._custom_objects_api = lazy.k8s.client.CustomObjectsApi()
+        api = lazy.k8s.client.ApiClient(configuration)
+        self._core_v1 = lazy.k8s.client.CoreV1Api(api)
+        self._batch_v1 = lazy.k8s.client.BatchV1Api(api)
+        self._custom_objects_api = lazy.k8s.client.CustomObjectsApi(api)
 
         logging.debug(f"{self.__class__.__name__} initialized")
 
@@ -113,6 +117,12 @@ class KubernetesSystem(System):
         """Returns the Kubernetes Core V1 API client."""
         assert self._core_v1 is not None
         return self._core_v1
+
+    @property
+    def effective_kube_config_path(self) -> Path:
+        """Return the resolved path backing the initialized Kubernetes clients."""
+        assert self._kube_config_file is not None
+        return self._kube_config_file
 
     @property
     def batch_v1(self) -> k8s.client.BatchV1Api:
@@ -168,6 +178,13 @@ class KubernetesSystem(System):
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
         return job.name if isinstance(job.test_run.test, AIDynamoK8sTestDefinition) else None
+
+    @staticmethod
+    def _has_dynamo_driver(job: KubernetesJob) -> bool:
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+        test = job.test_run.test
+        return isinstance(test, AIDynamoK8sTestDefinition) and test.cmd_args.driver is not None
 
     def get_network_attachment_definitions(self) -> list[str]:
         """Return all NetworkAttachmentDefinitions in the cluster as 'namespace/name' strings."""
@@ -557,6 +574,8 @@ class KubernetesSystem(System):
             return
 
         # The wrapper appends 'profile' to --cmd and adds --url, --endpoint-type chat, --streaming, --artifact-dir.
+        model = tdef.cmd_args.model
+        assert model is not None  # required for AIPerf by the workload schema
         cmd = aiperf.cmd.split()
         if cmd and cmd[-1] == "profile":
             cmd = cmd[:-1]
@@ -572,7 +591,7 @@ class KubernetesSystem(System):
             "--result-dir",
             results_path,
             "--model",
-            tdef.cmd_args.model,
+            model,
             "--port",
             str(tdef.cmd_args.port),
             "--report-name",
@@ -690,6 +709,9 @@ class KubernetesSystem(System):
         return status.get("conditions", [])
 
     def _is_dynamo_graph_deployment_running(self, job: KubernetesJob) -> bool:
+        if self._has_dynamo_driver(job):
+            # Drivers are invoked by the runner, so status and dependency checks have no side effects.
+            return not job.driver_started
         if self._genai_perf_completed:
             return False
 
@@ -746,6 +768,11 @@ class KubernetesSystem(System):
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
         tdef = cast(AIDynamoK8sTestDefinition, k_job.test_run.test)
+        if self._has_dynamo_driver(k_job):
+            if not k_job.cleanup_verified:
+                self.collect_driver_logs(k_job)
+                self.delete_owned_dgd(k_job)
+            return
         try:
             self.store_logs_for_job(
                 k_job.name,
@@ -762,8 +789,93 @@ class KubernetesSystem(System):
         if job.uid is None:
             logging.warning(f"DynamoGraphDeployment '{job.name}' has no recorded UID; not deleting it.")
             return
-        self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
+        if self._has_dynamo_driver(job):
+            if job.cleanup_verified:
+                return
+            self._delete_dgd_by_uid(
+                job.name, self._dgd_version(job.api_version), job.uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT
+            )
+            self._wait_for_driver_cleanup(job)
+            job.cleanup_verified = True
+        else:
+            self._delete_dgd_by_uid(job.name, self._dgd_version(job.api_version), job.uid)
         self._genai_perf_completed = False
+
+    def _read_owned_dgd(self, job: KubernetesJob, timeout: float) -> dict[str, Any]:
+        return cast(
+            dict,
+            self.custom_objects_api.get_namespaced_custom_object(
+                group="nvidia.com",
+                version=self._dgd_version(job.api_version),
+                namespace=self.default_namespace,
+                plural="dynamographdeployments",
+                name=job.name,
+                _request_timeout=timeout,
+            ),
+        )
+
+    def check_owned_dgd_identity(self, job: KubernetesJob, timeout: float) -> None:
+        """Require the live graph to match the identity recorded at admission."""
+        meta = self._read_owned_dgd(job, timeout)["metadata"]
+        if (
+            meta.get("uid") != job.uid
+            or (meta.get("labels") or {}).get(RUN_ID_LABEL) != job.run_id
+            or meta.get("deletionTimestamp")
+        ):
+            raise RuntimeError(f"DynamoGraphDeployment '{job.name}' no longer matches the created graph")
+
+    def _wait_for_driver_cleanup(self, job: KubernetesJob) -> None:
+        deadline = time.monotonic() + DRIVER_CLEANUP_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                meta = self._read_owned_dgd(job, timeout=min(remaining, LOST_CREATE_REQUEST_TIMEOUT))["metadata"]
+            except lazy.k8s.client.ApiException as exc:
+                if exc.status != 404:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pods = self.core_v1.list_namespaced_pod(
+                    namespace=self.default_namespace,
+                    label_selector=self._owned_pod_selector(job),
+                    _request_timeout=min(remaining, LOST_CREATE_REQUEST_TIMEOUT),
+                )
+                if not pods.items:
+                    return
+            else:
+                if meta.get("uid") != job.uid:
+                    raise RuntimeError(f"DynamoGraphDeployment '{job.name}' now has a different UID")
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError(f"Could not verify removal of DynamoGraphDeployment '{job.name}' and its pods")
+
+    def collect_driver_logs(self, job: KubernetesJob) -> None:
+        """Best effort snapshot of owned graph pod logs with a separate, bounded budget."""
+        deadline = time.monotonic() + LOST_CREATE_REQUEST_TIMEOUT
+        output_dir = job.test_run.output_path / "driver-pods"
+        try:
+            pods = self.core_v1.list_namespaced_pod(
+                namespace=self.default_namespace,
+                label_selector=self._owned_pod_selector(job),
+                _request_timeout=LOST_CREATE_REQUEST_TIMEOUT,
+            )
+            output_dir.mkdir(exist_ok=True)
+            for pod in pods.items:
+                for container in pod.spec.containers:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    try:
+                        logs = self.core_v1.read_namespaced_pod_log(
+                            name=pod.metadata.name,
+                            namespace=self.default_namespace,
+                            container=container.name,
+                            _request_timeout=remaining,
+                        )
+                        (output_dir / f"{pod.metadata.name}_{container.name}.log").write_text(logs)
+                    except Exception:
+                        logging.warning("Failed to collect logs for %s/%s", pod.metadata.name, container.name)
+        except Exception:
+            logging.exception("Failed to collect logs for Dynamo experiment %s", job.name)
 
     def _delete_dgd_by_uid(self, name: str, version: str, uid: str, request_timeout: float | None = None) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
@@ -893,6 +1005,7 @@ class KubernetesSystem(System):
         timeout: int = 60,
         interval: int = 1,
         on_created: Callable[[dict[str, Any]], None] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """
         Create an ai_dynamo_k8s DynamoGraphDeployment without touching any existing graph.
@@ -908,6 +1021,12 @@ class KubernetesSystem(System):
         name = job_spec["metadata"]["name"]
         run_id = job_spec["metadata"]["labels"][RUN_ID_LABEL]
         version = self._dgd_version(job_spec.get("apiVersion", ""))
+        request_timeout = LOST_CREATE_REQUEST_TIMEOUT
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"DynamoGraphDeployment '{name}' has no time left for create")
+            request_timeout = min(request_timeout, remaining)
         try:
             created = self.custom_objects_api.create_namespaced_custom_object(
                 group="nvidia.com",
@@ -915,6 +1034,7 @@ class KubernetesSystem(System):
                 namespace=self.default_namespace,
                 plural="dynamographdeployments",
                 body=job_spec,
+                _request_timeout=request_timeout,
             )
         except lazy.k8s.client.ApiException as e:
             if e.status == 409:
@@ -924,7 +1044,7 @@ class KubernetesSystem(System):
                 ) from e
             self._reap_lost_create(name, version, run_id, on_created)
             raise
-        except Exception:
+        except BaseException:
             self._reap_lost_create(name, version, run_id, on_created)
             raise
         created = cast(dict, created)
@@ -933,15 +1053,21 @@ class KubernetesSystem(System):
         try:
             if on_created is not None:
                 on_created(created)
-            start_time = time.time()
-            while time.time() - start_time < timeout:
-                if self._is_dynamo_graph_deployment_observable(name, version):
+            observe_deadline = time.monotonic() + timeout
+            if deadline is not None:
+                observe_deadline = min(deadline, observe_deadline)
+            while (remaining := observe_deadline - time.monotonic()) > 0:
+                if self._is_dynamo_graph_deployment_observable(
+                    name, version, request_timeout=min(LOST_CREATE_REQUEST_TIMEOUT, remaining)
+                ):
                     return created
-                time.sleep(interval)
+                time.sleep(min(interval, max(0.0, observe_deadline - time.monotonic())))
             raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
         except BaseException:
             try:
-                self._delete_dgd_by_uid(name, version, created["metadata"]["uid"])
+                self._delete_dgd_by_uid(
+                    name, version, created["metadata"]["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT
+                )
             except Exception:
                 logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
             raise
@@ -1141,16 +1267,20 @@ class KubernetesSystem(System):
                 )
                 raise
 
-    def _is_dynamo_graph_deployment_observable(self, job_name: str, version: str = "v1alpha1") -> bool:
+    def _is_dynamo_graph_deployment_observable(
+        self, job_name: str, version: str = "v1alpha1", request_timeout: float | None = None
+    ) -> bool:
         logging.debug(f"Attempting to observe DynamoGraphDeployment '{job_name}'.")
         try:
             api_instance = self.custom_objects_api
+            extra = {} if request_timeout is None else {"_request_timeout": request_timeout}
             deployment = api_instance.get_namespaced_custom_object(
                 group="nvidia.com",
                 version=version,
                 namespace=self.default_namespace,
                 plural="dynamographdeployments",
                 name=job_name,
+                **extra,
             )
             if deployment:
                 logging.debug(f"DynamoGraphDeployment '{job_name}' found with details: {deployment}.")

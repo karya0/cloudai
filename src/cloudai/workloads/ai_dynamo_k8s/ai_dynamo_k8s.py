@@ -29,6 +29,8 @@ from cloudai.core import File, Installable, JobStatusResult, TestRun
 from cloudai.models.workload import CmdArgs, TestDefinition
 from cloudai.workloads.ai_dynamo.ai_dynamo import AIPERF_ARTIFACTS_DIR
 
+from .drivers import get_driver
+
 DNS1123_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 AIPERF_JSON = "profile_export_aiperf.json"
 AIPERF_LOG = "aiperf.log"
@@ -181,14 +183,27 @@ class AIDynamoK8sCmdArgs(CmdArgs):
 
     dgd_template: Path = Field(description="Path to a DynamoGraphDeployment YAML template.")
     dgd_name: str = Field(description="metadata.name of the created DynamoGraphDeployment.")
-    image: str = Field(description="Image for the 'main' container of every component.")
-    model: str = Field(description="Value for every '--model' argument in the template.")
+    image: str | None = Field(default=None, description="Image override for every 'main' container.")
+    model: str | None = Field(default=None, description="Override for every '--model' argument in the template.")
     replicas: dict[str, int] = Field(default_factory=dict, description="Replicas per component name.")
     router_mode: str | None = Field(default=None, description="DYN_ROUTER_MODE for frontend components.")
     extra_env: dict[str, str] = Field(default_factory=dict, description="Env set on every 'main' container.")
     port: int = Field(default=8000, description="Dynamo frontend HTTP port inside the frontend pod.")
     endpoint: str = DEFAULT_ENDPOINT
     aiperf: AIDynamoK8sAIPerf = Field(default_factory=AIDynamoK8sAIPerf)
+    driver: str | None = Field(default=None, description="Bundled Python driver. Omit to run AIPerf.")
+    driver_args: dict[str, Any] = Field(default_factory=dict, description="Configuration for the selected driver.")
+
+    @model_validator(mode="after")
+    def _validate_driver(self) -> "AIDynamoK8sCmdArgs":
+        if self.driver is None:
+            if not self.image or not self.model:
+                raise ValueError("image and model are required for AIPerf")
+            if self.driver_args:
+                raise ValueError("driver_args requires a driver")
+        else:
+            get_driver(self.driver).DriverArgs.model_validate(self.driver_args)
+        return self
 
     @field_validator("endpoint")
     @classmethod
@@ -230,18 +245,25 @@ class AIDynamoK8sTestDefinition(TestDefinition):
         problem = output_name_problem(self.success_marker)
         if problem:
             raise ValueError(f"success_marker {problem}")
-        if self.success_marker.casefold() == self.cmd_args.aiperf.report_name.casefold():
+        if self.cmd_args.driver is not None:
+            if self.success_marker in {"driver", "driver-pods", "created-dgd.json", "deployment.yaml", "test-run.toml"}:
+                raise ValueError("success_marker conflicts with a CloudAI run artifact")
+        elif self.success_marker.casefold() == self.cmd_args.aiperf.report_name.casefold():
             raise ValueError(f"success_marker and aiperf report-name are both '{self.success_marker}'")
         return self
 
     @property
     def installables(self) -> list[Installable]:
+        if self.cmd_args.driver is not None:
+            return super().installables
         return [*self.cmd_args.aiperf.installables, *super().installables]
 
     def was_run_successful(self, tr: TestRun) -> JobStatusResult:
         success_marker = tr.output_path / self.success_marker
         if not _is_regular_file(success_marker):
             return JobStatusResult(False, error_message=f"Success marker file not found: {success_marker.absolute()}")
+        if self.cmd_args.driver is not None:
+            return JobStatusResult(True)
         refused = tr.output_path / AIPERF_REFUSED
         if os.path.lexists(refused):
             return JobStatusResult(False, error_message=f"aiperf refused to run over earlier results: {refused}")

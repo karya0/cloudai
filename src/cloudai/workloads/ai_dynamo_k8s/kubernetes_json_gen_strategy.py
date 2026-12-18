@@ -47,6 +47,11 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
 
     def apply_overrides(self, template: dict[str, Any], tdef: AIDynamoK8sTestDefinition) -> dict[str, Any]:
         args = tdef.cmd_args
+        if not isinstance(template, dict) or template.get("kind") != "DynamoGraphDeployment":
+            raise ValueError("dgd_template must contain a DynamoGraphDeployment")
+        api_version = template.get("apiVersion")
+        if api_version not in ("nvidia.com/v1alpha1", "nvidia.com/v1beta1"):
+            raise ValueError("dgd_template must use nvidia.com/v1alpha1 or nvidia.com/v1beta1")
         deployment = copy.deepcopy(template)
         deployment.setdefault("metadata", {})["name"] = args.dgd_name
         run_id = uuid.uuid4().hex
@@ -54,6 +59,8 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
 
         components = deployment.get("spec", {}).get("components", [])
         names = {c.get("name") for c in components}
+        if not components or None in names or len(names) != len(components):
+            raise ValueError("DGD template must have at least one component and distinct component names")
         unknown = set(args.replicas) - names
         if unknown:
             raise ValueError(f"replicas set for components not in the template: {sorted(unknown)}")
@@ -61,23 +68,29 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
         model_replaced = False
         frontends = 0
         for component in components:
-            main = self._main_container(component)
             pod_meta = component["podTemplate"].get("metadata") or {}
             component["podTemplate"]["metadata"] = pod_meta
             pod_meta["labels"] = {**(pod_meta.get("labels") or {}), RUN_ID_LABEL: run_id}
-            main["image"] = args.image
-            model_replaced = self._replace_model(main, args.model) or model_replaced
             if component.get("name") in args.replicas:
                 component["replicas"] = args.replicas[component["name"]]
-            if component.get("type") == "frontend":
+            frontend = component.get("type") == "frontend"
+            if frontend:
                 frontends += 1
-                self._require_aiperf_container(component, args.aiperf.container)
-                if args.router_mode is not None:
-                    self._set_env(main, "DYN_ROUTER_MODE", args.router_mode)
+                if args.driver is None:
+                    self._require_aiperf_container(component, args.aiperf.container)
+            if not (args.image or args.model or args.extra_env or (frontend and args.router_mode is not None)):
+                continue
+            main = self._main_container(component)
+            if args.image is not None:
+                main["image"] = args.image
+            if args.model is not None:
+                model_replaced = self._replace_model(main, args.model) or model_replaced
+            if frontend and args.router_mode is not None:
+                self._set_env(main, "DYN_ROUTER_MODE", args.router_mode)
             for name, value in args.extra_env.items():
                 self._set_env(main, name, value)
 
-        if not model_replaced:
+        if args.model is not None and not model_replaced:
             raise ValueError("No component in the DGD template has a '--model' argument to override")
         if args.router_mode is not None and frontends == 0:
             raise ValueError("router_mode is set but the DGD template has no frontend component")

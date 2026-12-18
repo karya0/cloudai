@@ -27,8 +27,9 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from kubernetes import client
+from pydantic import BaseModel, ConfigDict
 
-from cloudai.core import TestRun, TestScenario
+from cloudai.core import TestRun, TestScenario, TestScenarioParser
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
@@ -36,6 +37,7 @@ from cloudai.systems.kubernetes.kubernetes_system import DGD_NAME_LABEL
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
 from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIDynamoK8sAIPerf
+from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
 
 TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
 UID = "0f1e2d3c-0000-1111-2222-333344445555"
@@ -825,9 +827,10 @@ class TestKubeContext:
         state["kube_context"] = "test-context"
         with patch("kubernetes.config.load_kube_config") as mock_load:
             system = KubernetesSystem(**state)
-        mock_load.assert_called_once_with(
-            config_file=str(k8s_system.kube_config_path.resolve()), context="test-context"
-        )
+        kwargs = mock_load.call_args.kwargs
+        assert kwargs["config_file"] == str(k8s_system.kube_config_path.resolve())
+        assert kwargs["context"] == "test-context"
+        assert kwargs["client_configuration"] is system.core_v1.api_client.configuration
         assert system.kubectl_cmd("delete", "dgd", "x") == [
             "kubectl",
             "--kubeconfig",
@@ -900,6 +903,76 @@ class TestRunner:
             runner.monitor_jobs()
         mock_owned.assert_called_once_with(job)
         assert runner.shutting_down
+
+
+class ExampleDriverArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: int
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_inline_driver_runner(k8s_system: KubernetesSystem, tmp_path: Path, fails: bool) -> None:
+    k8s_system.kube_context = "test-context"
+    scenario_file = tmp_path / "scenario.toml"
+    scenario_file.write_text(
+        f'''name = "scenario"
+[[Tests]]
+id = "smoke"
+name = "smoke"
+description = "Dynamo driver"
+test_template_name = "AIDynamoK8s"
+time_limit = "2m"
+[Tests.cmd_args]
+dgd_template = "{TEMPLATE}"
+dgd_name = "my-graph"
+driver = "dram_guard"
+[Tests.cmd_args.driver_args]
+count = 3
+'''
+    )
+    driver = Mock(DriverArgs=ExampleDriverArgs)
+    driver.run.side_effect = RuntimeError("driver failure") if fails else None
+    with patch.object(ai_dynamo_k8s_module, "get_driver", return_value=driver):
+        scenario = TestScenarioParser(scenario_file, k8s_system, {}, {}).parse()
+    runner = KubernetesRunner(mode="run", system=k8s_system, test_scenario=scenario, output_path=tmp_path / "run")
+    tr = scenario.test_runs[0]
+    api = k8s_system.custom_objects_api
+
+    def fake_create(spec: dict, on_created: Callable[[dict], None], deadline: float) -> dict:
+        assert deadline > time.monotonic()
+        created = created_response()
+        created["metadata"]["labels"] = spec["metadata"]["labels"]
+        on_created(created)
+        get_dgd.side_effect = [created, client.ApiException(status=404)]
+        return created
+
+    with (
+        patch.object(KubernetesSystem, "create_owned_dgd", side_effect=fake_create),
+        patch.object(api, "get_namespaced_custom_object") as get_dgd,
+        patch.object(api, "delete_namespaced_custom_object") as delete_dgd,
+        patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[])),
+        patch.object(KubernetesSystem, "_run_aiperf") as aiperf,
+        patch("cloudai.workloads.ai_dynamo_k8s.drivers.get_driver", return_value=driver),
+    ):
+        runner.submit_test(tr)
+        if fails:
+            with pytest.raises(RuntimeError, match="driver failure"):
+                runner.monitor_jobs()
+        else:
+            assert runner.monitor_jobs() == 1
+            assert runner.monitor_jobs() == 0
+
+    aiperf.assert_not_called()
+    driver.run.assert_called_once()
+    ctx, args = driver.run.call_args.args
+    assert isinstance(ctx, DriverContext)
+    assert args.count == 3
+    assert (ctx.name, ctx.uid, ctx.namespace, ctx.kube_context) == ("my-graph", UID, "test-namespace", "test-context")
+    assert ctx.output_dir == tr.output_path / "driver"
+    assert (tr.output_path / "success-marker.txt").exists() is (not fails)
+    assert get_dgd.call_count == 2
+    delete_dgd.assert_called_once()
+    assert delete_dgd.call_args.kwargs["body"].preconditions.uid == UID
 
 
 class TestReapOwnedJobs:

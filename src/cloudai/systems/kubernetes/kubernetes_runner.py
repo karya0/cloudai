@@ -19,7 +19,7 @@ import logging
 import time
 from typing import cast
 
-from cloudai.core import BaseJob, BaseRunner, TestRun
+from cloudai.core import BaseJob, BaseRunner, JobStatusResult, TestRun
 from cloudai.util import parse_time_limit
 
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
@@ -34,6 +34,12 @@ def _is_owned_dgd(tr: TestRun) -> bool:
     return isinstance(tr.test, AIDynamoK8sTestDefinition)
 
 
+def _driver_test(tr: TestRun) -> bool:
+    from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+
+    return isinstance(tr.test, AIDynamoK8sTestDefinition) and tr.test.cmd_args.driver is not None
+
+
 class KubernetesRunner(BaseRunner):
     """Implementation of the Runner for a system using Kubernetes."""
 
@@ -44,6 +50,8 @@ class KubernetesRunner(BaseRunner):
     def _submit_test(self, tr: TestRun) -> KubernetesJob:
         logging.info(f"Running test: {tr.name}")
         tr.output_path = self.get_job_output_path(tr)
+        if _driver_test(tr) and (not tr.time_limit or parse_time_limit(tr.time_limit).total_seconds() <= 0):
+            raise ValueError("A Dynamo experiment driver requires a positive time_limit")
         job_name = tr.name.replace(".", "-").lower()
         job_spec = self.get_json_gen_strategy(self.system, tr).gen_json()
         job_kind = job_spec.get("kind", "").lower()
@@ -68,10 +76,29 @@ class KubernetesRunner(BaseRunner):
         if tr.iterations > 1:
             raise RuntimeError("ai_dynamo_k8s supports iterations = 1 only (the DGD delete is asynchronous).")
 
-        def persist(created: dict) -> None:
-            (tr.output_path / CREATED_DGD_FILE_NAME).write_text(json.dumps(created, indent=2, default=str))
+        deadline = None
+        if _driver_test(tr):
+            from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
 
-        created = k8s_system.create_owned_dgd(job_spec, on_created=persist)
+            tdef = cast(AIDynamoK8sTestDefinition, tr.test)
+            marker = tr.output_path / tdef.success_marker
+            if marker.exists() or marker.is_symlink():
+                raise FileExistsError(f"Dynamo experiment result already exists: {marker}")
+            # Exclusive creation fences a second invocation against the same output directory.
+            (tr.output_path / "driver").mkdir()
+            assert tr.time_limit
+            deadline = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
+
+        def persist(created: dict) -> None:
+            path = tr.output_path / CREATED_DGD_FILE_NAME
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(created, indent=2, default=str))
+            tmp.replace(path)
+
+        if deadline is None:
+            created = k8s_system.create_owned_dgd(job_spec, on_created=persist)
+        else:
+            created = k8s_system.create_owned_dgd(job_spec, on_created=persist, deadline=deadline)
         meta = created["metadata"]
         job = KubernetesJob(
             tr,
@@ -82,13 +109,73 @@ class KubernetesRunner(BaseRunner):
             uid=meta["uid"],
             run_id=job_spec["metadata"]["labels"][RUN_ID_LABEL],
         )
-        if tr.time_limit:
+        if deadline is not None:
+            self._deadlines[tr] = deadline
+        elif tr.time_limit:
             self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
         return job
 
     def monitor_jobs(self) -> int:
         self._enforce_time_limits()
+        if self.mode == "run":
+            for job in list(self.jobs):
+                k_job = cast(KubernetesJob, job)
+                if _driver_test(job.test_run) and not k_job.driver_started:
+                    self._run_driver(k_job)
         return super().monitor_jobs()
+
+    def _run_driver(self, job: KubernetesJob) -> None:
+        from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
+        from cloudai.workloads.ai_dynamo_k8s.drivers import get_driver
+        from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
+
+        system = cast(KubernetesSystem, self.system)
+        tr = job.test_run
+        test = cast(AIDynamoK8sTestDefinition, tr.test)
+        job.driver_started = True
+        try:
+            if not (job.uid and job.run_id and system.kube_context):
+                raise RuntimeError("Dynamo driver requires a recorded DGD UID, run ID and Kubernetes context")
+            name = test.cmd_args.driver
+            assert name is not None
+            driver = get_driver(name)
+            ctx = DriverContext(
+                name=job.name,
+                uid=job.uid,
+                namespace=system.default_namespace,
+                api_version=job.api_version,
+                run_id=job.run_id,
+                core_v1=system.core_v1,
+                custom_objects_api=system.custom_objects_api,
+                output_dir=tr.output_path / "driver",
+                deadline=self._deadlines[tr],
+                kube_config_path=system.effective_kube_config_path,
+                kube_context=system.kube_context,
+                cancelled=lambda: self.shutting_down,
+            )
+            system.check_owned_dgd_identity(job, ctx.timeout())
+            driver.run(ctx, driver.DriverArgs.model_validate(test.cmd_args.driver_args))
+            ctx.timeout()
+        except BaseException as exc:
+            if not job.cleanup_verified:
+                system.collect_driver_logs(job)
+            try:
+                system.delete_owned_dgd(job)
+            except Exception:
+                logging.exception("Failed to clean up Dynamo experiment %s", job.name)
+            self.update_run_output(job, JobStatusResult(False, error_message=str(exc)))
+            raise
+        try:
+            system.collect_driver_logs(job)
+            system.delete_owned_dgd(job)
+            if self.shutting_down:
+                raise InterruptedError("Dynamo experiment driver was cancelled")
+            # Mark completion only after the driver succeeds and teardown is verified.
+            with (tr.output_path / test.success_marker).open("x"):
+                pass
+        except BaseException as exc:
+            self.update_run_output(job, JobStatusResult(False, error_message=str(exc)))
+            raise
 
     def _enforce_time_limits(self) -> None:
         if self.mode != "run" or not self._deadlines:
