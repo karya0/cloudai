@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Copy locally and supply the Guard-enabled v1beta1 template. Its Frontend must
+# have one replica, VllmWorkerA one and VllmWorkerB zero. Configure both workers
+# to use a dedicated existing Guard on the same node, with distinct Guard slot
+# indices in the same tenant and lineage. Set the lineage to dgd_name.
+# The frontend main container must have Python 3 and a local OpenAI-compatible
+# streaming chat endpoint. Configure routing/state discovery in the template.
+# Use an isolated benchmark namespace and a unique graph name and Guard selector.
+# Allow room for both workers during the handoff.
+name = "gaas-handoff"
+
+[[Tests]]
+id = "gaas-handoff"
+name = "gaas-handoff"
+description = "Warm one GaaS worker, replace it with a cold consumer, then replay"
+test_template_name = "AIDynamoK8s"
+num_nodes = 1
+time_limit = "00:30:00"
+
+[Tests.cmd_args]
+dgd_template = "local/gaas_handoff.yaml"
+dgd_name = "gaas-handoff"
+driver = "gaas"
+
+[Tests.cmd_args.driver_args]
+producer = "VllmWorkerA"
+consumer = "VllmWorkerB"
+guard_selector = "app=gaas-handoff-guard"
+guard_index = 0
+model = "Qwen/Qwen3-0.6B"
+# Choose a synthetic prefix long enough to fill the configured cache blocks.
+prompt = """
+Cloud storage systems split data into blocks so indexes can be searched without
+loading every value. A cache can have several layers with different capacity,
+latency, and cost. Explain how a cache uses these layers to reduce redundant
+work. Include examples of cold requests, warm requests, and eviction.
+"""
+prompt_repetitions = 32
+requests = 4
