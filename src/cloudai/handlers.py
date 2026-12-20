@@ -319,6 +319,7 @@ def execute_experiment(
     single_sbatch = isinstance(runner.runner, SingleSbatchRunner)
     successful = False
     cleanup_error: DgdCleanupError | None = None
+    completed = False
     try:
         runner.runner.experiment_output.write()
         if on_start is not None:
@@ -342,6 +343,7 @@ def execute_experiment(
             successful = handle_dse_job(runner) == 0
         else:
             logging.error("Mixing DSE and non-DSE jobs is not allowed.")
+        completed = True
     finally:
         reap_errors = _reap_owned_jobs(runner.runner)
         if cleanup_error is not None and _owned_cleanup_verified(runner.runner):
@@ -354,6 +356,9 @@ def execute_experiment(
             cleanup_error = None
         elif cleanup_error is not None:
             cleanup_error = reap_errors[-1] if reap_errors else cleanup_error
+        elif completed and reap_errors:
+            # The run returned, but the reap could not verify removal: fail with one error line.
+            cleanup_error = reap_errors[-1]
         else:
             for error in reap_errors:
                 logging.error(str(error))

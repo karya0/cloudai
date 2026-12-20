@@ -27,7 +27,7 @@ from cloudai.output import elapsed_seconds
 from cloudai.util import parse_time_limit
 
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from .kubernetes_system import KubernetesSystem
+from .kubernetes_system import DgdCleanupError, KubernetesSystem
 
 CREATED_DGD_FILE_NAME = "created-dgd.json"
 
@@ -248,7 +248,11 @@ class KubernetesRunner(BaseRunner):
             if deadline is not None and now > deadline:
                 message = f"Job {job.id} for test {job.test_run.name} exceeded time_limit {job.test_run.time_limit}"
                 logging.error(message)
-                self.shutdown()
+                try:
+                    self.shutdown()
+                except DgdCleanupError as exc:
+                    # The time-limit failure must survive a cleanup error; the reap pass decides removal.
+                    raise TimeoutError(message) from exc
                 # Not a JobFailureError: Runner.run swallows that and the CLI would exit 0.
                 raise TimeoutError(message)
 

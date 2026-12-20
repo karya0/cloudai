@@ -1311,6 +1311,85 @@ class TestCleanupRetry:
         else:
             assert not warnings
 
+    @pytest.mark.parametrize("case", ["reap_fails", "timeout_reap_verifies", "timeout_never_verified"])
+    def test_cli_reap_and_time_limit_outcomes(
+        self,
+        runner: KubernetesRunner,
+        owned_job: KubernetesJob,
+        owned_created: dict,
+        owned_tr: TestRun,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        case: str,
+    ) -> None:
+        """The run's own outcome survives a cleanup error, and removal unverified after the reap exits 1."""
+        system = cast(KubernetesSystem, runner.system)
+        frontend = client.V1Pod(metadata=client.V1ObjectMeta(name="frontend-0"))
+        pods = Mock(return_value=client.V1PodList(items=[frontend]))
+        reads = [owned_created]
+
+        def read(**_: Any) -> dict:
+            if reads:
+                return reads.pop()
+            raise client.ApiException(status=404)
+
+        def run() -> bool:
+            runner.jobs.append(owned_job)
+            if case == "reap_fails":
+                return True  # the run returns without cleaning up; only the reap tries
+            runner._deadlines = {owned_tr: 0.0}
+            try:
+                runner._enforce_time_limits()
+            finally:
+                if case == "timeout_reap_verifies":
+                    pods.return_value = client.V1PodList(items=[])
+            return True
+
+        monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.DRIVER_CLEANUP_TIMEOUT", 0.05)
+        monkeypatch.setattr("cloudai.handlers.load_experiment", Mock(return_value=(system, [], runner.test_scenario)))
+        monkeypatch.setattr(
+            "cloudai.handlers.create_experiment_runner", Mock(return_value=Mock(runner=runner, run=run))
+        )
+        monkeypatch.setattr("cloudai.handlers._ensure_installation", Mock())
+        monkeypatch.setattr("cloudai.handlers.generate_reports", Mock())
+        monkeypatch.setattr("cloudai.cli.cli.register_signal_handlers", Mock())
+        monkeypatch.setattr(KubernetesSystem, "collect_driver_logs", Mock())
+        args = argparse.Namespace(
+            test_scenario=None,
+            system_config=None,
+            tests_dir=None,
+            hook_dir=None,
+            output_dir=None,
+            mode="run",
+            single_sbatch=False,
+            enable_cache_without_check=False,
+        )
+        with (
+            patch.object(system.custom_objects_api, "get_namespaced_custom_object", side_effect=read),
+            patch.object(system.custom_objects_api, "delete_namespaced_custom_object"),
+            patch.object(system.core_v1, "list_namespaced_pod", pods),
+            patch.object(KubernetesRunner, "get_job_status", return_value=JobStatusResult(True)),
+            caplog.at_level("INFO"),
+        ):
+            if case == "reap_fails":
+                exit_code = handle_dry_run_and_run(args)
+            else:
+                # As at 88ff7e4d, a time-limit overrun leaves the handler as the TimeoutError.
+                with pytest.raises(TimeoutError, match="exceeded time_limit"):
+                    handle_dry_run_and_run(args)
+                exit_code = 1
+
+        gpu_errors = [r for r in caplog.records if r.levelname == "ERROR" and "may still hold GPUs" in r.getMessage()]
+        assert exit_code == 1
+        if case == "timeout_reap_verifies":
+            assert not gpu_errors
+            assert owned_job.cleanup_verified
+        else:
+            assert len(gpu_errors) == 1
+            assert not owned_job.cleanup_verified
+        # The time-limit path keeps the shutdown status ("cancelled") that 88ff7e4d recorded.
+        assert runner.experiment_output.experiment.status == ("completed" if case == "reap_fails" else "cancelled")
+
 
 class TestReapOwnedJobs:
     def test_owned_job_is_uid_deleted_without_shutdown(self, owned_job: KubernetesJob) -> None:
