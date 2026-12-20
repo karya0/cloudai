@@ -26,6 +26,7 @@ import click
 
 import cloudai.core
 import cloudai.handlers
+from cloudai.systems.kubernetes import DgdCleanupError
 
 
 def register_signal_handlers(signal_handler: Callable) -> None:
@@ -75,6 +76,11 @@ def handle_dry_run_and_run(args: argparse.Namespace) -> int:
             on_start=on_start,
         )
     except cloudai.handlers.InstallationError:
+        return 1
+    except DgdCleanupError as exc:
+        # The test results are already recorded; cleanup must still fail the run, but without a traceback.
+        logging.error(str(exc))
+        logging.debug("Cleanup failure details", exc_info=True)
         return 1
 
     if args.single_sbatch or not any(tr.is_dse_job for tr in scenario.test_runs):

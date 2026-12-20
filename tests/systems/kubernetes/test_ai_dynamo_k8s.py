@@ -26,14 +26,15 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+import urllib3
 from kubernetes import client
 from pydantic import BaseModel, ConfigDict
 
-from cloudai.core import TestRun, TestScenario, TestScenarioParser
+from cloudai.core import JobStatusResult, TestRun, TestScenario, TestScenarioParser
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from cloudai.systems.kubernetes.kubernetes_system import DGD_NAME_LABEL
+from cloudai.systems.kubernetes.kubernetes_system import CLEANUP_REQUEST_TIMEOUT, DGD_NAME_LABEL, DgdCleanupError
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
 from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIDynamoK8sAIPerf
@@ -376,7 +377,7 @@ class TestDeleteOwnedDgd:
         assert kwargs["version"] == "v1beta1"
         assert kwargs["namespace"] == "test-namespace"
         assert kwargs["body"] == client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=UID))
-        assert kwargs["_request_timeout"] == 10
+        assert kwargs["_request_timeout"] == CLEANUP_REQUEST_TIMEOUT
         assert mock_pods.call_args.kwargs["label_selector"] == SELECTOR
         assert owned_job.cleanup_verified
 
@@ -386,11 +387,15 @@ class TestDeleteOwnedDgd:
         api = k8s_system.custom_objects_api
         with (
             patch.object(api, "get_namespaced_custom_object", return_value=created),
-            patch.object(api, "delete_namespaced_custom_object", side_effect=client.ApiException(status=409)),
-            pytest.raises(client.ApiException) as error,
+            patch.object(
+                api, "delete_namespaced_custom_object", side_effect=client.ApiException(status=409)
+            ) as mock_delete,
+            pytest.raises(DgdCleanupError) as error,
         ):
             k8s_system.delete_owned_dgd(owned_job)
-        assert error.value.status == 409
+        assert isinstance(error.value.__cause__, client.ApiException)
+        assert error.value.__cause__.status == 409
+        mock_delete.assert_called_once()
         assert not owned_job.cleanup_verified
 
     def test_mismatched_run_id_refuses_delete(self, k8s_system: KubernetesSystem, owned_job: KubernetesJob) -> None:
@@ -1084,6 +1089,162 @@ def test_driver_scenario_rejects_other_tests(
     driver_scenario.test_runs.append(owned_tr)
     with pytest.raises(ValueError, match="must contain exactly one test"):
         KubernetesRunner(mode="run", system=k8s_system, test_scenario=driver_scenario, output_path=tmp_path)
+
+
+def connect_timeout() -> urllib3.exceptions.ConnectTimeoutError:
+    return urllib3.exceptions.ConnectTimeoutError(None, "Connection timed out. (connect timeout=0.33)")
+
+
+class TestCleanupRetry:
+    @pytest.fixture
+    def owned_created(self) -> dict:
+        created = created_response()
+        created["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
+        return created
+
+    @pytest.mark.parametrize("flaky", ["identity", "delete", "verify", "pods"])
+    def test_transient_errors_are_retried(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, owned_created: dict, flaky: str
+    ) -> None:
+        gone = client.ApiException(status=404)
+        flakes = [connect_timeout(), connect_timeout()]
+        gets = {
+            "identity": [*flakes, owned_created, gone],
+            "verify": [owned_created, *flakes, gone],
+        }.get(flaky, [owned_created, gone])
+        api = k8s_system.custom_objects_api
+        with (
+            patch("time.sleep") as mock_sleep,
+            patch.object(api, "get_namespaced_custom_object", side_effect=gets) as mock_get,
+            patch.object(
+                api, "delete_namespaced_custom_object", side_effect=[*flakes, None] if flaky == "delete" else None
+            ) as mock_delete,
+            patch.object(
+                k8s_system.core_v1,
+                "list_namespaced_pod",
+                side_effect=[*flakes, client.V1PodList(items=[])] if flaky == "pods" else None,
+                return_value=client.V1PodList(items=[]),
+            ) as mock_pods,
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+
+        # Two transient failures, then success: three calls to the flaky request (plus one read on the other side).
+        flaky_mock, calls = {
+            "identity": (mock_get, 3 + 1),
+            "verify": (mock_get, 1 + 3),
+            "delete": (mock_delete, 3),
+            "pods": (mock_pods, 3),
+        }[flaky]
+        assert flaky_mock.call_count == calls
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [1, 2]
+        assert all(c.kwargs["_request_timeout"] == CLEANUP_REQUEST_TIMEOUT for c in mock_get.call_args_list)
+        assert owned_job.cleanup_verified
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            connect_timeout(),
+            urllib3.exceptions.MaxRetryError(Mock(), "/apis/nvidia.com", reason=connect_timeout()),
+            urllib3.exceptions.ProtocolError("Connection aborted."),
+            client.ApiException(status=503),
+            client.ApiException(status=429),
+        ],
+    )
+    def test_permanent_transient_failure_is_bounded(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, error: Exception
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch("time.sleep") as mock_sleep,
+            patch.object(api, "get_namespaced_custom_object", side_effect=error) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(DgdCleanupError, match="Cleanup of DynamoGraphDeployment 'my-graph'") as raised,
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+
+        assert mock_get.call_count == 4
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [1, 2, 4]
+        assert raised.value.__cause__ is error
+        assert "may still hold GPUs" in str(raised.value)
+        mock_delete.assert_not_called()
+        assert not owned_job.cleanup_verified
+
+    def test_non_transient_api_error_is_not_retried(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        with (
+            patch("time.sleep") as mock_sleep,
+            patch.object(
+                k8s_system.custom_objects_api, "get_namespaced_custom_object", side_effect=client.ApiException(403)
+            ) as mock_get,
+            pytest.raises(DgdCleanupError, match="ApiException"),
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+        mock_get.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_404_on_verify_means_gone_without_retry(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, owned_created: dict
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch("time.sleep") as mock_sleep,
+            patch.object(
+                api, "get_namespaced_custom_object", side_effect=[owned_created, client.ApiException(status=404)]
+            ) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch.object(
+                k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[])
+            ) as mock_pods,
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+        assert mock_get.call_count == 2
+        mock_delete.assert_called_once()
+        mock_pods.assert_called_once()
+        mock_sleep.assert_not_called()
+        assert owned_job.cleanup_verified
+
+    def test_404_on_identity_read_skips_delete_without_retry(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        with (
+            patch("time.sleep") as mock_sleep,
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)) as mock_get,
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[])),
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+        assert mock_get.call_count == 2
+        mock_delete.assert_not_called()
+        mock_sleep.assert_not_called()
+        assert owned_job.cleanup_verified
+
+    def test_completion_records_result_before_cleanup_error(
+        self, runner: KubernetesRunner, owned_job: KubernetesJob
+    ) -> None:
+        error = DgdCleanupError("Cleanup of DynamoGraphDeployment 'my-graph' failed")
+        status = JobStatusResult(True)
+        with (
+            patch.object(KubernetesSystem, "delete_owned_dgd", side_effect=error),
+            patch.object(KubernetesRunner, "get_job_status", return_value=status),
+            patch.object(KubernetesRunner, "update_run_output") as mock_update,
+            pytest.raises(DgdCleanupError),
+        ):
+            runner.on_job_completion(owned_job)
+        mock_update.assert_called_once_with(owned_job, status)
+
+    def test_reap_logs_cleanup_error_without_traceback(
+        self, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        runner = MagicMock(mode="run", jobs=[owned_job])
+        runner.system.delete_owned_dgd.side_effect = DgdCleanupError("Cleanup of DynamoGraphDeployment failed")
+        with caplog.at_level("INFO"):
+            _reap_owned_jobs(runner)
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1
+        assert "Cleanup of DynamoGraphDeployment failed" in errors[0].getMessage()
+        assert errors[0].exc_info is None
 
 
 class TestReapOwnedJobs:

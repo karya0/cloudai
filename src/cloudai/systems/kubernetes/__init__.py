@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
-# Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,9 +17,10 @@
 from .kubernetes_installer import KubernetesInstaller
 from .kubernetes_job import KubernetesJob
 from .kubernetes_runner import KubernetesRunner
-from .kubernetes_system import KubernetesSystem
+from .kubernetes_system import DgdCleanupError, KubernetesSystem
 
 __all__ = [
+    "DgdCleanupError",
     "KubernetesInstaller",
     "KubernetesJob",
     "KubernetesRunner",

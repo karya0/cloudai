@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeVar, cast
 
 import urllib3
 
@@ -42,6 +42,38 @@ LOST_CREATE_POLL_WINDOW = 60
 LOST_CREATE_POLL_INTERVAL = 3
 LOST_CREATE_REQUEST_TIMEOUT = 10
 DRIVER_CLEANUP_TIMEOUT = 60
+# Post-run cleanup requests get a fixed (connect, read) timeout and a bounded retry on transient API errors.
+CLEANUP_REQUEST_TIMEOUT = (5.0, 30.0)
+CLEANUP_RETRY_DELAYS = (1, 2, 4)
+
+T = TypeVar("T")
+
+
+class DgdCleanupError(RuntimeError):
+    """Removal of an owned DynamoGraphDeployment could not be completed or verified."""
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (urllib3.exceptions.ConnectTimeoutError, urllib3.exceptions.MaxRetryError, urllib3.exceptions.ProtocolError),
+    ):
+        return True
+    status = getattr(exc, "status", None) if isinstance(exc, lazy.k8s.client.ApiException) else None
+    return status is not None and (status == 429 or status >= 500)
+
+
+def _retry_transient(what: str, call: Callable[[], T]) -> T:
+    """Run a Kubernetes API call, retrying transient errors with backoff; other errors (e.g. 404) propagate."""
+    for delay in CLEANUP_RETRY_DELAYS:
+        try:
+            return call()
+        except Exception as exc:
+            if not _is_transient_api_error(exc):
+                raise
+            logging.warning(f"{what} failed ({type(exc).__name__}: {exc}); retrying in {delay}s")
+            time.sleep(delay)
+    return call()
 
 
 class KubernetesSystem(System):
@@ -777,20 +809,32 @@ class KubernetesSystem(System):
     def delete_owned_dgd(self, job: KubernetesJob) -> None:
         """Delete a recorded ai_dynamo_k8s DGD and verify graph and run-labeled pod absence."""
         if not job.uid:
-            raise RuntimeError(f"DynamoGraphDeployment '{job.name}' has no recorded UID; cannot verify cleanup")
+            raise DgdCleanupError(f"DynamoGraphDeployment '{job.name}' has no recorded UID; cannot verify cleanup")
         if job.cleanup_verified:
             return
-        request_timeout = kubernetes_request_timeout(LOST_CREATE_REQUEST_TIMEOUT)
+        uid = job.uid
         try:
-            self.check_owned_dgd_identity(job, request_timeout, allow_deleting=True)
-        except lazy.k8s.client.ApiException as exc:
-            if exc.status != 404:
-                raise
-        else:
-            self._delete_dgd_by_uid(
-                job.name, self._dgd_version(job.api_version), job.uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT
-            )
-        self._wait_for_driver_cleanup(job)
+            try:
+                _retry_transient(
+                    f"Reading DynamoGraphDeployment '{job.name}'",
+                    lambda: self.check_owned_dgd_identity(job, CLEANUP_REQUEST_TIMEOUT, allow_deleting=True),
+                )
+            except lazy.k8s.client.ApiException as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                _retry_transient(
+                    f"Deleting DynamoGraphDeployment '{job.name}'",
+                    lambda: self._delete_dgd_by_uid(
+                        job.name, self._dgd_version(job.api_version), uid, request_timeout=CLEANUP_REQUEST_TIMEOUT
+                    ),
+                )
+            self._wait_for_driver_cleanup(job)
+        except Exception as exc:
+            raise DgdCleanupError(
+                f"Cleanup of DynamoGraphDeployment '{job.name}' (uid={uid}) in namespace '{self.default_namespace}' "
+                f"failed: {type(exc).__name__}: {exc}. The graph or its pods may still hold GPUs."
+            ) from exc
         job.cleanup_verified = True
         self._genai_perf_completed = False
 
@@ -822,20 +866,24 @@ class KubernetesSystem(System):
 
     def _wait_for_driver_cleanup(self, job: KubernetesJob) -> None:
         deadline = time.monotonic() + DRIVER_CLEANUP_TIMEOUT
-        while (remaining := deadline - time.monotonic()) > 0:
+        while deadline - time.monotonic() > 0:
             try:
-                request_timeout = kubernetes_request_timeout(min(remaining, LOST_CREATE_REQUEST_TIMEOUT))
-                meta = self._read_owned_dgd(job, timeout=request_timeout)["metadata"]
+                meta = _retry_transient(
+                    f"Reading DynamoGraphDeployment '{job.name}'",
+                    lambda: self._read_owned_dgd(job, timeout=CLEANUP_REQUEST_TIMEOUT),
+                )["metadata"]
             except lazy.k8s.client.ApiException as exc:
                 if exc.status != 404:
                     raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if deadline - time.monotonic() <= 0:
                     break
-                pods = self.core_v1.list_namespaced_pod(
-                    namespace=self.default_namespace,
-                    label_selector=self._owned_pod_selector(job),
-                    _request_timeout=kubernetes_request_timeout(min(remaining, LOST_CREATE_REQUEST_TIMEOUT)),
+                pods = _retry_transient(
+                    f"Listing pods of DynamoGraphDeployment '{job.name}'",
+                    lambda: self.core_v1.list_namespaced_pod(
+                        namespace=self.default_namespace,
+                        label_selector=self._owned_pod_selector(job),
+                        _request_timeout=CLEANUP_REQUEST_TIMEOUT,
+                    ),
                 )
                 if not pods.items:
                     return
@@ -896,7 +944,9 @@ class KubernetesSystem(System):
         except Exception:
             logging.exception("Failed to collect logs for Dynamo experiment %s", job.name)
 
-    def _delete_dgd_by_uid(self, name: str, version: str, uid: str, request_timeout: float | None = None) -> None:
+    def _delete_dgd_by_uid(
+        self, name: str, version: str, uid: str, request_timeout: float | tuple[float, float] | None = None
+    ) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
         extra: dict[str, Any] = {} if request_timeout is None else {"_request_timeout": request_timeout}
         try:

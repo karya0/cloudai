@@ -47,6 +47,7 @@ from cloudai.models.scenario import ReportConfig
 from cloudai.models.workload import TestDefinition
 from cloudai.parser import HOOK_ROOT
 from cloudai.reporter import JUnitReporter, StatusReporter, TarballReporter
+from cloudai.systems.kubernetes import DgdCleanupError
 from cloudai.systems.slurm import SingleSbatchRunner, SlurmSystem
 from cloudai.test_parser import TestConfigFailure, failure_declaring, load_test_toml_file
 from cloudai.toml_utils import format_toml_decode_error
@@ -357,6 +358,9 @@ def _reap_owned_jobs(runner: BaseRunner) -> None:
             continue
         try:
             runner.system.delete_owned_dgd(job)  # type: ignore[attr-defined]
+        except DgdCleanupError as exc:
+            logging.error(f"Failed to delete owned job {job.id}: {exc}")
+            logging.debug("Owned job cleanup failure details", exc_info=True)
         except Exception:
             logging.exception(f"Failed to delete owned job {job.id}")
 

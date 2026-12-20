@@ -27,7 +27,7 @@ from cloudai.output import elapsed_seconds
 from cloudai.util import parse_time_limit
 
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from .kubernetes_system import KubernetesSystem
+from .kubernetes_system import DgdCleanupError, KubernetesSystem
 
 CREATED_DGD_FILE_NAME = "created-dgd.json"
 
@@ -261,7 +261,12 @@ class KubernetesRunner(BaseRunner):
         k_job = cast(KubernetesJob, job)
         if _is_owned_dgd(k_job.test_run):
             if self.mode == "run":
-                k8s_system.delete_owned_dgd(k_job)
+                try:
+                    k8s_system.delete_owned_dgd(k_job)
+                except DgdCleanupError:
+                    # Record the workload's own result before the cleanup error ends the run.
+                    self.update_run_output(k_job, self.get_job_status(k_job))
+                    raise
         elif k_job.kind == "dynamographdeployment":
             k8s_system._delete_dynamo_graph_deployment(k_job.name)
         else:

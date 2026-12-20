@@ -14,12 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from click.testing import CliRunner
 
 from cloudai.cli import main
+from cloudai.cli.cli import handle_dry_run_and_run
+from cloudai.systems.kubernetes import DgdCleanupError
 
 
 @pytest.mark.parametrize("cli", ["-h", "--help"])
@@ -154,3 +158,28 @@ def test_mandatory_path_args(subcommand: str, opt: str, tmp_path: Path):
     result = runner.invoke(main, [subcommand, *[f"{k}={v}" for k, v in opt2path.items()]])
     assert result.exit_code == 2
     assert f"Invalid value for '{opt}'" in result.output and "does not exist" in result.output
+
+
+def test_cleanup_error_exits_1_without_traceback(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    scenario = MagicMock(test_runs=[])
+    monkeypatch.setattr("cloudai.handlers.load_experiment", Mock(return_value=(MagicMock(), [], scenario)))
+    monkeypatch.setattr("cloudai.handlers.create_experiment_runner", Mock())
+    error = DgdCleanupError("Cleanup of DynamoGraphDeployment 'g' failed: MaxRetryError: timed out")
+    monkeypatch.setattr("cloudai.handlers.execute_experiment", Mock(side_effect=error))
+    args = argparse.Namespace(
+        test_scenario=None,
+        system_config=None,
+        tests_dir=None,
+        hook_dir=None,
+        output_dir=None,
+        mode="run",
+        single_sbatch=False,
+        enable_cache_without_check=False,
+    )
+
+    with caplog.at_level("INFO"):
+        assert handle_dry_run_and_run(args) == 1
+
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert [r.getMessage() for r in errors] == [str(error)]
+    assert errors[0].exc_info is None
