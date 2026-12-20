@@ -318,6 +318,7 @@ def execute_experiment(
     has_dse = any(tr.is_dse_job for tr in scenario.test_runs)
     single_sbatch = isinstance(runner.runner, SingleSbatchRunner)
     successful = False
+    cleanup_error: DgdCleanupError | None = None
     try:
         runner.runner.experiment_output.write()
         if on_start is not None:
@@ -332,14 +333,30 @@ def execute_experiment(
         logging.info(scenario.pretty_print())
         logging.info(f"Scenario results will be stored at: {runner.runner.scenario_root}")
         if single_sbatch or not has_dse:
-            successful = runner.run()
+            try:
+                successful = runner.run()
+            except DgdCleanupError as exc:
+                # Decided after the reap below: only cleanup that is still unverified fails the run.
+                cleanup_error = exc
         elif all(tr.is_dse_job for tr in scenario.test_runs):
             successful = handle_dse_job(runner) == 0
         else:
             logging.error("Mixing DSE and non-DSE jobs is not allowed.")
-        return successful
     finally:
-        _reap_owned_jobs(runner.runner)
+        reap_errors = _reap_owned_jobs(runner.runner)
+        if cleanup_error is not None and _owned_cleanup_verified(runner.runner):
+            cause = cleanup_error.__cause__ or cleanup_error
+            logging.warning(
+                f"First removal check failed ({type(cause).__name__}: {cause}); the reap pass verified removal"
+            )
+            # The run loop stopped at this job's cleanup, so the result is the job's own status.
+            successful = all(runner.runner.get_job_status(job).is_successful for job in runner.runner.jobs)
+            cleanup_error = None
+        elif cleanup_error is not None:
+            cleanup_error = reap_errors[-1] if reap_errors else cleanup_error
+        else:
+            for error in reap_errors:
+                logging.error(str(error))
         runner.runner.finish_output(successful)
         generate_reports(
             system,
@@ -347,22 +364,35 @@ def execute_experiment(
             runner.runner.scenario_root,
             dry_run=runner.runner.mode == "dry-run" and (single_sbatch or not has_dse),
         )
+    if cleanup_error is not None:
+        raise cleanup_error
+    return successful
 
 
-def _reap_owned_jobs(runner: BaseRunner) -> None:
-    """Delete, by UID, owned DGDs still live after the run loop exits (e.g. on an exception); others are untouched."""
+def _owned_cleanup_verified(runner: BaseRunner) -> bool:
+    return all(getattr(job, "cleanup_verified", False) for job in runner.jobs if getattr(job, "uid", None))
+
+
+def _reap_owned_jobs(runner: BaseRunner) -> list[DgdCleanupError]:
+    """
+    Delete, by UID, owned DGDs still live after the run loop exits (e.g. on an exception); others are untouched.
+
+    Cleanup errors are returned for the caller to report; other errors are logged here.
+    """
+    errors: list[DgdCleanupError] = []
     if runner.mode != "run":
-        return
+        return errors
     for job in list(runner.jobs):
         if getattr(job, "uid", None) is None:
             continue
         try:
             runner.system.delete_owned_dgd(job)  # type: ignore[attr-defined]
         except DgdCleanupError as exc:
-            logging.error(f"Failed to delete owned job {job.id}: {exc}")
-            logging.debug("Owned job cleanup failure details", exc_info=True)
+            logging.debug(f"Failed to delete owned job {job.id}", exc_info=True)
+            errors.append(exc)
         except Exception:
             logging.exception(f"Failed to delete owned job {job.id}")
+    return errors
 
 
 def handle_generate_report(args: argparse.Namespace) -> int:

@@ -15,6 +15,7 @@
 # limitations under the License.
 
 
+import argparse
 import inspect
 import json
 import os
@@ -30,6 +31,7 @@ import urllib3
 from kubernetes import client
 from pydantic import BaseModel, ConfigDict
 
+from cloudai.cli.cli import handle_dry_run_and_run
 from cloudai.core import JobStatusResult, TestRun, TestScenario, TestScenarioParser
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
@@ -1220,31 +1222,94 @@ class TestCleanupRetry:
         mock_sleep.assert_not_called()
         assert owned_job.cleanup_verified
 
-    def test_completion_records_result_before_cleanup_error(
-        self, runner: KubernetesRunner, owned_job: KubernetesJob
-    ) -> None:
-        error = DgdCleanupError("Cleanup of DynamoGraphDeployment 'my-graph' failed")
-        status = JobStatusResult(True)
-        with (
-            patch.object(KubernetesSystem, "delete_owned_dgd", side_effect=error),
-            patch.object(KubernetesRunner, "get_job_status", return_value=status),
-            patch.object(KubernetesRunner, "update_run_output") as mock_update,
-            pytest.raises(DgdCleanupError),
-        ):
-            runner.on_job_completion(owned_job)
-        mock_update.assert_called_once_with(owned_job, status)
-
-    def test_reap_logs_cleanup_error_without_traceback(
+    def test_reap_returns_cleanup_error_for_the_caller(
         self, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
     ) -> None:
         runner = MagicMock(mode="run", jobs=[owned_job])
-        runner.system.delete_owned_dgd.side_effect = DgdCleanupError("Cleanup of DynamoGraphDeployment failed")
+        error = DgdCleanupError("Cleanup of DynamoGraphDeployment failed")
+        runner.system.delete_owned_dgd.side_effect = error
         with caplog.at_level("INFO"):
-            _reap_owned_jobs(runner)
+            assert _reap_owned_jobs(runner) == [error]
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    @pytest.mark.parametrize("verified", ["at_once", "by_reap", "never"])
+    def test_cli_exit_follows_cleanup_verified_after_reap(
+        self,
+        runner: KubernetesRunner,
+        owned_job: KubernetesJob,
+        owned_created: dict,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        verified: str,
+    ) -> None:
+        """Replay of 18:37Z: the frontend pod outlives the first verify window, then the reap pass verifies."""
+        system = cast(KubernetesSystem, runner.system)
+        frontend = client.V1Pod(metadata=client.V1ObjectMeta(name="frontend-0"))
+        pods = Mock(return_value=client.V1PodList(items=[] if verified == "at_once" else [frontend]))
+        reads = [owned_created]
+
+        def read(**_: Any) -> dict:
+            if reads:
+                return reads.pop()
+            raise client.ApiException(status=404)
+
+        def run() -> bool:
+            runner.jobs.append(owned_job)
+            try:
+                runner.on_job_completion(owned_job)
+            finally:
+                if verified == "by_reap":
+                    pods.return_value = client.V1PodList(items=[])  # the frontend pod is gone by the reap
+            return True
+
+        monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.DRIVER_CLEANUP_TIMEOUT", 0.05)
+        monkeypatch.setattr("cloudai.handlers.load_experiment", Mock(return_value=(system, [], runner.test_scenario)))
+        monkeypatch.setattr(
+            "cloudai.handlers.create_experiment_runner", Mock(return_value=Mock(runner=runner, run=run))
+        )
+        monkeypatch.setattr("cloudai.handlers._ensure_installation", Mock())
+        monkeypatch.setattr("cloudai.handlers.generate_reports", Mock())
+        monkeypatch.setattr("cloudai.cli.cli.register_signal_handlers", Mock())
+        args = argparse.Namespace(
+            test_scenario=None,
+            system_config=None,
+            tests_dir=None,
+            hook_dir=None,
+            output_dir=None,
+            mode="run",
+            single_sbatch=False,
+            enable_cache_without_check=False,
+        )
+        with (
+            patch.object(system.custom_objects_api, "get_namespaced_custom_object", side_effect=read),
+            patch.object(system.custom_objects_api, "delete_namespaced_custom_object") as mock_delete,
+            patch.object(system.core_v1, "list_namespaced_pod", pods),
+            patch.object(KubernetesRunner, "get_job_status", return_value=JobStatusResult(True)),
+            caplog.at_level("INFO"),
+        ):
+            exit_code = handle_dry_run_and_run(args)
+
+        mock_delete.assert_called_once()
         errors = [r for r in caplog.records if r.levelname == "ERROR"]
-        assert len(errors) == 1
-        assert "Cleanup of DynamoGraphDeployment failed" in errors[0].getMessage()
-        assert errors[0].exc_info is None
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        if verified == "never":
+            assert exit_code == 1
+            assert len(errors) == 1
+            assert "may still hold GPUs" in errors[0].getMessage()
+            assert errors[0].exc_info is None
+            assert not owned_job.cleanup_verified
+            return
+        assert exit_code == 0
+        assert not errors
+        assert owned_job.cleanup_verified
+        if verified == "by_reap":
+            assert warnings == [
+                "First removal check failed (TimeoutError: Could not verify removal of DynamoGraphDeployment "
+                "'my-graph' and its pods); the reap pass verified removal"
+            ]
+            assert runner.experiment_output.experiment.status == "completed"
+        else:
+            assert not warnings
 
 
 class TestReapOwnedJobs:
@@ -1270,7 +1335,7 @@ class TestReapOwnedJobs:
 
     def test_execute_experiment_reaps_on_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         runner = MagicMock()
-        reaper = Mock()
+        reaper = Mock(return_value=[])
         monkeypatch.setattr("cloudai.handlers._ensure_installation", Mock(side_effect=RuntimeError("boom")))
         monkeypatch.setattr("cloudai.handlers.generate_reports", Mock())
         monkeypatch.setattr("cloudai.handlers._reap_owned_jobs", reaper)
