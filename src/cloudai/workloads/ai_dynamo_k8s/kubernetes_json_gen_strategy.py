@@ -34,16 +34,19 @@ class AIDynamoK8sJsonGenStrategy(JsonGenStrategy):
     MAIN_CONTAINER = "main"
 
     def gen_json(self) -> Dict[Any, Any]:
-        tdef = cast(AIDynamoK8sTestDefinition, self.test_run.test)
-        with tdef.cmd_args.dgd_template.open() as f:
-            template = yaml.safe_load(f)
-
-        deployment = self.apply_overrides(template, tdef)
+        deployment = self.render()
 
         with (self.test_run.output_path / self.DEPLOYMENT_FILE_NAME).open("w") as f:
             yaml.safe_dump(deployment, f)
 
         return deployment
+
+    def render(self) -> dict[str, Any]:
+        """Return what gen_json creates, without writing it (to check the GPU-hour cap before any create)."""
+        tdef = cast(AIDynamoK8sTestDefinition, self.test_run.test)
+        with tdef.cmd_args.dgd_template.open() as f:
+            template = yaml.safe_load(f)
+        return self.apply_overrides(template, tdef)
 
     def apply_overrides(self, template: dict[str, Any], tdef: AIDynamoK8sTestDefinition) -> dict[str, Any]:
         args = tdef.cmd_args

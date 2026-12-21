@@ -22,7 +22,14 @@ At create, a record (name, UID, namespace, context, T0, deadline = T0 + time_lim
 index (append-only JSON lines, one write per line; the latest line per UID wins; state changes are appended there
 only). The reaper deletes every open record past its deadline by UID precondition only, inside
 the recorded kubeconfig, context and namespace, verifies absence, then marks it done. It runs before each create,
-on demand (`cloudai reap-dgds`) and from a wake hook.
+on demand (`cloudai reap-dgds`), from a wake hook, and as a detached one-shot per graph scheduled at create for its
+deadline (`cloudai reap-dgds --uid UID --not-before DEADLINE`), which survives the run's process dying.
+
+gpu-approval.json (written by `cloudai approval-write`) is read from the run's --output-dir only and must name the
+scenario and that directory. DGD_SAFEGUARDS_VERSION marks this safeguards line (cleanup-timeout, after 76ad23c6):
+the writer stamps it into the approval, every create refuses an approval with a missing or different marker, and
+dgd-run.json records it. It is a package constant, not a git lookup (installs have no .git). An older cloudai
+ignores the marker, so the proof that a graph was created by this line is the marker in its dgd-run.json.
 """
 
 from __future__ import annotations
@@ -32,9 +39,12 @@ import json
 import logging
 import math
 import os
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from cloudai.util.lazy_imports import lazy
 
@@ -57,6 +67,8 @@ RUN_RECORD_FILE_NAME = "dgd-run.json"
 APPROVAL_FILE_NAME = "gpu-approval.json"
 INDEX_ENV = "CLOUDAI_DGD_RUNS_INDEX"
 DEFAULT_INDEX = "~/.cloudai/dgd-runs.jsonl"
+# Bump when a create-time safeguard changes; approvals stamped with another value are refused.
+DGD_SAFEGUARDS_VERSION = 1
 
 Clients = tuple["k8s.client.CustomObjectsApi", "k8s.client.CoreV1Api"]
 
@@ -180,57 +192,172 @@ def dgd_gpu_count(spec: dict[str, Any], claim_templates: ClaimTemplates | None =
     return total
 
 
-def _load_approval(search_dirs: list[Path]) -> tuple[Path, int, float]:
-    approval = next((d / APPROVAL_FILE_NAME for d in search_dirs if (d / APPROVAL_FILE_NAME).is_file()), None)
-    if approval is None:
-        raise GpuBudgetError(f"No {APPROVAL_FILE_NAME} in {', '.join(map(str, search_dirs))}; refusing to create")
+def _positive_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _positive_hours(value: Any) -> TypeGuard[float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def load_approval(output_dir: Path, run_name: str) -> tuple[Path, int, float]:
+    """
+    Read <output_dir>/gpu-approval.json, never any other place, and refuse unless it binds this run.
+
+    Bound means: it names run_name (the scenario name) and output_dir (resolved), and carries this code's
+    DGD_SAFEGUARDS_VERSION. Returns the path, gpu_count and hard_stop_gpu_hours.
+    """
+    out = output_dir.resolve()
+    approval = out / APPROVAL_FILE_NAME
+    if not approval.is_file():
+        raise GpuBudgetError(
+            f"No {APPROVAL_FILE_NAME} in the run's output dir {out} (write it with `cloudai approval-write`); "
+            "refusing to create"
+        )
     try:
         data = json.loads(approval.read_text())
     except Exception as e:
         raise GpuBudgetError(f"{approval} is not valid JSON ({type(e).__name__}); refusing to create") from e
     if not isinstance(data, dict):
         raise GpuBudgetError(f"{approval} is not a JSON object; refusing to create")
+    marker = data.get("dgd_safeguards_version")
+    if not _positive_int(marker):
+        raise GpuBudgetError(f"{approval} has no dgd_safeguards_version (got {marker!r}); refusing to create")
+    if marker != DGD_SAFEGUARDS_VERSION:
+        older = "older" if marker < DGD_SAFEGUARDS_VERSION else "newer"
+        raise GpuBudgetError(
+            f"{approval} has dgd_safeguards_version {marker}, {older} than this cloudai's {DGD_SAFEGUARDS_VERSION}; "
+            "refusing to create"
+        )
+    if data.get("run_name") != run_name:
+        raise GpuBudgetError(
+            f"{approval} names run {data.get('run_name')!r}, not this run {run_name!r}; refusing to create"
+        )
+    if data.get("output_dir") != str(out):
+        raise GpuBudgetError(
+            f"{approval} names output dir {data.get('output_dir')!r}, not this run's {str(out)!r}; refusing to create"
+        )
     gpus, cap = data.get("gpu_count"), data.get("hard_stop_gpu_hours")
-    if isinstance(gpus, bool) or not isinstance(gpus, int) or gpus <= 0:
+    if not _positive_int(gpus):
         raise GpuBudgetError(f"{approval} needs a positive integer gpu_count (got {gpus!r}); refusing to create")
-    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= 0:
+    if not _positive_hours(cap):
         raise GpuBudgetError(f"{approval} needs a positive hard_stop_gpu_hours (got {cap!r}); refusing to create")
     return approval, gpus, cap
 
 
+def _require_limit(time_limit_seconds: float | None, what: str) -> float:
+    if time_limit_seconds is None or time_limit_seconds <= 0:
+        raise GpuBudgetError(f"{what} needs a positive time_limit to check the GPU-hour cap; refusing to create")
+    return time_limit_seconds
+
+
+def _dgd_gpus(approval: Path, approved: int, dgd_spec: dict[str, Any], claim_templates: ClaimTemplates | None) -> int:
+    requested = dgd_gpu_count(dgd_spec, claim_templates)
+    if requested <= 0:
+        raise GpuBudgetError("The DGD requests no GPUs, so its GPU count cannot be checked; refusing to create")
+    if requested > approved:
+        raise GpuBudgetError(
+            f"The DGD requests {requested} GPUs but {approval} approves gpu_count {approved}; refusing to create"
+        )
+    return requested
+
+
+def _over(need: float, cap: float) -> bool:
+    """Compare in hours, with a relative tolerance so that an exact fit (20 min x 1 GPU vs 1/3) passes."""
+    return need > cap and not math.isclose(need, cap, rel_tol=1e-9)
+
+
 def check_gpu_budget(
-    search_dirs: list[Path],
+    output_dir: Path,
+    run_name: str,
     time_limit_seconds: float | None,
     dgd_spec: dict[str, Any] | None = None,
     claim_templates: ClaimTemplates | None = None,
+    committed_gpu_hours: float = 0.0,
 ) -> tuple[Path, int]:
     """
-    Refuse unless time_limit x GPUs <= hard_stop_gpu_hours of the first gpu-approval.json in search_dirs.
+    Refuse unless committed_gpu_hours + time_limit x GPUs <= hard_stop_gpu_hours of this run's bound approval.
 
-    Without dgd_spec the GPUs are the approval's gpu_count. With it they are what the DGD requests (sum over its
-    components): the DGD asking for more than the approval, or for none, refuses. Returns the approval path and the
-    GPU count used. Compared in hours, with a relative tolerance so that an exact fit (20 min x 1 GPU against
-    0.3333333333333333) passes.
+    committed_gpu_hours is what earlier creates of the same run (process) already took, so repeated creates (e.g.
+    DSE steps, which swap the scenario's test runs) cannot exceed the cap together. Without dgd_spec the GPUs are the
+    approval's gpu_count. With it they are what the DGD requests (sum over its components): the DGD asking for more
+    than the approval, or for none, refuses. Returns the approval path and the GPU count used.
     """
-    approval, gpus, cap = _load_approval(search_dirs)
-    if time_limit_seconds is None or time_limit_seconds <= 0:
-        raise GpuBudgetError("ai_dynamo_k8s needs a positive time_limit to check the GPU-hour cap; refusing to create")
+    approval, gpus, cap = load_approval(output_dir, run_name)
+    limit = _require_limit(time_limit_seconds, "ai_dynamo_k8s")
     if dgd_spec is not None:
-        requested = dgd_gpu_count(dgd_spec, claim_templates)
-        if requested <= 0:
-            raise GpuBudgetError("The DGD requests no GPUs, so its GPU count cannot be checked; refusing to create")
-        if requested > gpus:
-            raise GpuBudgetError(
-                f"The DGD requests {requested} GPUs but {approval} approves gpu_count {gpus}; refusing to create"
-            )
-        gpus = requested
-    need = time_limit_seconds / 3600 * gpus
-    if need > cap and not math.isclose(need, cap, rel_tol=1e-9):
+        gpus = _dgd_gpus(approval, gpus, dgd_spec, claim_templates)
+    need = limit / 3600 * gpus
+    if _over(committed_gpu_hours + need, cap):
         raise GpuBudgetError(
-            f"time_limit {time_limit_seconds / 3600:.4g} h x gpu_count {gpus} = {need:.4g} GPU-h exceeds "
-            f"hard_stop_gpu_hours {cap:.4g} in {approval}; refusing to create"
+            f"time_limit {limit / 3600:.4g} h x gpu_count {gpus} = {need:.4g} GPU-h"
+            + (f" plus {committed_gpu_hours:.4g} GPU-h already committed by this run" if committed_gpu_hours else "")
+            + f" exceeds hard_stop_gpu_hours {cap:.4g} in {approval}; refusing to create"
         )
     return approval, gpus
+
+
+PlannedDgd = tuple[str, float | None, dict[str, Any], ClaimTemplates | None]
+
+
+def check_scenario_budget(output_dir: Path, run_name: str, planned: list[PlannedDgd]) -> float:
+    """
+    Before the first create: refuse unless the sum over the scenario's DGD tests of time_limit x DGD GPUs fits.
+
+    planned holds (test name, time_limit seconds, rendered DGD spec, its claim templates) per DGD test. Each DGD
+    must also fit the approval's gpu_count. Returns the GPU-hours the scenario may spend.
+    """
+    approval, gpus, cap = load_approval(output_dir, run_name)
+    total, parts = 0.0, []
+    for name, limit, spec, templates in planned:
+        hours = _require_limit(limit, f"test {name!r}") / 3600
+        requested = _dgd_gpus(approval, gpus, spec, templates)
+        total += hours * requested
+        parts.append(f"{name} {hours:.4g} h x {requested}")
+    if _over(total, cap):
+        raise GpuBudgetError(
+            f"scenario {run_name!r}: sum over tests ({'; '.join(parts)}) = {total:.4g} GPU-h exceeds "
+            f"hard_stop_gpu_hours {cap:.4g} in {approval}; refusing to create"
+        )
+    return total
+
+
+def write_approval(
+    *,
+    output_dir: Path,
+    run_name: str,
+    gpu_count: int,
+    hard_stop_gpu_hours: float,
+    approved_by: str,
+    decision_reference: str,
+) -> Path:
+    """Write <output_dir>/gpu-approval.json bound to run_name and output_dir, atomically; never overwrite one."""
+    if not run_name or not approved_by.strip() or not decision_reference.strip():
+        raise ValueError("run name, approved_by and decision_reference must be non-empty")
+    if not _positive_int(gpu_count):
+        raise ValueError(f"gpu_count must be a positive integer (got {gpu_count!r})")
+    if not _positive_hours(hard_stop_gpu_hours):
+        raise ValueError(f"hard_stop_gpu_hours must be positive and finite (got {hard_stop_gpu_hours!r})")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out = output_dir.resolve()
+    path = out / APPROVAL_FILE_NAME
+    data = {
+        "run_name": run_name,
+        "output_dir": str(out),
+        "gpu_count": gpu_count,
+        "hard_stop_gpu_hours": hard_stop_gpu_hours,
+        "approved_by": approved_by,
+        "decision_reference": decision_reference,
+        "dgd_safeguards_version": DGD_SAFEGUARDS_VERSION,
+        "written_at": _iso(utcnow()),
+    }
+    tmp = out / f".{APPROVAL_FILE_NAME}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    try:
+        os.link(tmp, path)  # FileExistsError if an approval is already there: never replaced
+    finally:
+        tmp.unlink()
+    return path
 
 
 def new_record(
@@ -242,9 +369,14 @@ def new_record(
     time_limit_seconds: float,
     gpu_count: int,
     output_path: Path,
+    run_name: str | None = None,
+    approval: Path | None = None,
 ) -> dict[str, Any]:
     meta = created["metadata"]
     return {
+        "run_name": run_name,
+        "approval": str(approval) if approval else None,
+        "dgd_safeguards_version": DGD_SAFEGUARDS_VERSION,
         "name": meta["name"],
         "uid": meta["uid"],
         "namespace": system.default_namespace,
@@ -303,6 +435,54 @@ def save_record(record: dict[str, Any], index: Path | None = None) -> None:
     """At create: append the record to the index first (what the reaper reads), then write the output dir's copy."""
     _append_index(record, index or index_path())
     _write_output_record(record)
+
+
+_popen = subprocess.Popen  # replaced in tests
+
+
+def spawn_deadline_reap(record: dict[str, Any], index: Path | None = None) -> None:
+    """
+    Start a detached one-shot `cloudai reap-dgds --uid UID --not-before DEADLINE` for this graph.
+
+    It runs in its own session outside the run's process tree, so it reaps the graph at its deadline even when the
+    run dies. Never raises: a failed spawn is logged loudly and the graph stays covered by the wake reaper and the
+    reap before every create. Logs go to <index dir>/logs/reap-<uid>.log (default ~/.cloudai/logs).
+    """
+    uid = record.get("uid")
+    try:
+        path = index or index_path()
+        logs = path.parent / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        argv = [
+            sys.executable,
+            "-m",
+            "cloudai",
+            "--log-file",
+            str(logs / f"reap-{uid}.debug.log"),
+            "reap-dgds",
+            "--index",
+            str(path),
+            "--uid",
+            str(uid),
+            "--not-before",
+            record["deadline"],
+        ]
+        with (logs / f"reap-{uid}.log").open("ab") as log:
+            proc = _popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=str(logs),
+                start_new_session=True,
+                close_fds=True,
+            )
+        logging.info(f"Scheduled the deadline reap of DGD uid={uid} at {record['deadline']} (pid {proc.pid})")
+    except Exception:
+        logging.exception(
+            f"FAILED to schedule the deadline reap of DGD '{record.get('name')}' (uid={uid}); only the wake reaper "
+            "and the reap before the next create cover it now"
+        )
 
 
 def mark_done(record: dict[str, Any], note: str, index: Path | None = None) -> dict[str, Any]:
@@ -427,6 +607,25 @@ def _describe(record: dict[str, Any], reason: str) -> str:
     )
 
 
+def _reap_if_due(
+    rec: dict[str, Any], index: Path | None, now: datetime.datetime, clients_for: Callable[[dict[str, Any]], Clients]
+) -> str | None:
+    """Reap one open record if past its deadline; returns a problem message, or None when nothing is left to do."""
+    try:
+        if datetime.datetime.fromisoformat(rec["deadline"]) > now:
+            return None
+        note = reap_record(rec, clients_for(rec))
+        reason = "removal not verified"
+    except Exception as exc:
+        logging.error(f"Reaping DGD '{rec.get('name')}' (uid={rec.get('uid')}) failed: {type(exc).__name__}: {exc}")
+        note, reason = None, f"{type(exc).__name__}: {exc}"
+    if note is None:
+        return _describe(rec, reason)
+    logging.info(f"DGD '{rec['name']}' (uid={rec['uid']}) in {rec['namespace']}: {note}")
+    mark_done(rec, note, index)
+    return None
+
+
 def reap(
     index: Path | None = None,
     now: datetime.datetime | None = None,
@@ -445,20 +644,39 @@ def reap(
     for rec in records.values():
         if rec.get("status") != "open":
             continue
-        try:
-            if datetime.datetime.fromisoformat(rec["deadline"]) > now:
-                continue
-            note = reap_record(rec, clients_for(rec))
-            reason = "removal not verified"
-        except Exception as exc:
-            logging.error(f"Reaping DGD '{rec.get('name')}' (uid={rec.get('uid')}) failed: {type(exc).__name__}: {exc}")
-            note, reason = None, f"{type(exc).__name__}: {exc}"
-        if note is None:
-            problems.append(_describe(rec, reason))
-            continue
-        logging.info(f"DGD '{rec['name']}' (uid={rec['uid']}) in {rec['namespace']}: {note}")
-        mark_done(rec, note, index)
+        problem = _reap_if_due(rec, index, now, clients_for)
+        if problem:
+            problems.append(problem)
     return problems
+
+
+def reap_uid(
+    uid: str,
+    index: Path | None = None,
+    not_before: datetime.datetime | None = None,
+    clients_for: Callable[[dict[str, Any]], Clients] = _clients,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime.datetime] = utcnow,
+) -> list[str]:
+    """
+    Wait until not_before (wall clock, in short sleeps so a Mac sleep does not delay it), then reap this UID only.
+
+    A record already done is a no-op; other records are never touched. Returns the problems, as reap() does.
+    """
+    if not_before is not None:
+        while (left := (not_before - now()).total_seconds()) > 0:
+            sleep(min(left, 60.0))
+    records, errors = read_index(index)
+    for message in errors:
+        logging.error(message)
+    rec = records.get(uid)
+    if rec is None:
+        return [f"No run record with uid {uid} in {index or index_path()}"]
+    if rec.get("status") != "open":
+        logging.info(f"DGD '{rec.get('name')}' (uid={uid}): record already done; nothing to reap")
+        return []
+    problem = _reap_if_due(rec, index, now(), clients_for)
+    return [problem] if problem else []
 
 
 def close_record(

@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Not installed by CloudAI. To use: replace CLOUDAI_BIN with the absolute path of the cloudai executable, copy to
-  ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist and run
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist`.
+  Not installed by CloudAI. launchd expands neither ~ nor $HOME, so fill both placeholders with absolute paths:
+    mkdir -p ~/.cloudai/logs ~/Library/LaunchAgents
+    sed -e "s|CLOUDAI_BIN|$(command -v cloudai)|" -e "s|CLOUDAI_HOME|$HOME|g" \
+      conf/experimental/ai_dynamo_k8s/reap-dgds.launchd.plist > ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist
+  CLOUDAI_BIN is the cloudai executable of the venv the runs use (`command -v cloudai` with that venv active).
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.nvidia.cloudai.reap-dgds
+    rm ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist
+  Logs: ~/.cloudai/logs/reap-dgds.debug.log (CloudAI's log) and ~/.cloudai/logs/reap-dgds.err (stderr).
   StartCalendarInterval (unlike StartInterval) fires once on wake for intervals missed during sleep, so the reaper
   runs at login, every 5 minutes, and right after the Mac resumes. It only reads the local index unless a record is
   open and past its deadline.
@@ -16,7 +23,7 @@
   <array>
     <string>CLOUDAI_BIN</string>
     <string>--log-file</string>
-    <string>/tmp/cloudai-reap-dgds.debug.log</string>
+    <string>CLOUDAI_HOME/.cloudai/logs/reap-dgds.debug.log</string>
     <string>reap-dgds</string>
   </array>
   <key>EnvironmentVariables</key>
@@ -43,6 +50,6 @@
     <dict><key>Minute</key><integer>55</integer></dict>
   </array>
   <key>StandardErrorPath</key>
-  <string>/tmp/cloudai-reap-dgds.err</string>
+  <string>CLOUDAI_HOME/.cloudai/logs/reap-dgds.err</string>
 </dict>
 </plist>

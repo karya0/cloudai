@@ -52,6 +52,8 @@ class KubernetesRunner(BaseRunner):
     def __init__(self, mode: str, system: System, test_scenario: TestScenario, output_path: Path) -> None:
         super().__init__(mode, system, test_scenario, output_path)
         self._deadlines: dict[TestRun, float] = {}
+        self._scenario_budget_checked = False
+        self._committed_gpu_hours = 0.0
         tests = self.test_scenario.test_runs
         if len(tests) > 1 and any(_driver_test(tr) for tr in tests):
             raise ValueError("A Kubernetes scenario with a Dynamo experiment driver must contain exactly one test")
@@ -117,13 +119,8 @@ class KubernetesRunner(BaseRunner):
                 "verified:\n  " + "\n  ".join(problems) + "\nFix it, or close a record after checking the graph is "
                 "gone with: cloudai reap-dgds --mark-done <uid>"
             )
-        # Every create must fit the approval: the DGD's own GPU request, not a cached count.
-        system_out = Path(k8s_system.output_path).absolute()
+        approval, gpu_count = self._check_budget(k8s_system, tr, job_spec)
         limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
-        templates = dgd_runs.read_claim_templates(
-            k8s_system.custom_objects_api, k8s_system.default_namespace, dgd_runs.claim_template_names(job_spec)
-        )
-        _, gpu_count = dgd_runs.check_gpu_budget([system_out, system_out.parent], limit, job_spec, templates)
         # A graph is never created unless its index entry can be written.
         dgd_runs.check_index_writable()
 
@@ -157,12 +154,52 @@ class KubernetesRunner(BaseRunner):
                 start=start,
             )
 
-        created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job, t0, gpu_count)
+        created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job, t0, gpu_count, approval)
         if deadline is not None:
             self._deadlines[tr] = deadline
         elif limit:
             self._deadlines[tr] = t0_mono + limit
         return make_job(created)
+
+    def _check_budget(self, k8s_system: KubernetesSystem, tr: TestRun, job_spec: dict) -> tuple[Path, int]:
+        """Check the approval in the run's own --output-dir (bound to this scenario and dir) before a create."""
+        system_out = Path(k8s_system.output_path)
+        if not self._scenario_budget_checked:
+            self._check_scenario_budget(k8s_system, system_out)
+        # Every create must fit the approval: the DGD's own GPU request, not a cached count.
+        limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
+        templates = dgd_runs.read_claim_templates(
+            k8s_system.custom_objects_api, k8s_system.default_namespace, dgd_runs.claim_template_names(job_spec)
+        )
+        approval, gpus = dgd_runs.check_gpu_budget(
+            system_out, self.test_scenario.name, limit, job_spec, templates, self._committed_gpu_hours
+        )
+        # Counted from here on, created or not: every later create of this process fits what is left of the cap.
+        assert limit
+        self._committed_gpu_hours += limit / 3600 * gpus
+        return approval, gpus
+
+    def _check_scenario_budget(self, k8s_system: KubernetesSystem, system_out: Path) -> None:
+        """Before the first create: the scenario's DGD tests together must fit the approval's GPU-hour cap."""
+        from cloudai.workloads.ai_dynamo_k8s.kubernetes_json_gen_strategy import AIDynamoK8sJsonGenStrategy
+
+        planned: list[dgd_runs.PlannedDgd] = []
+        for other in self.test_scenario.test_runs:
+            if not _is_owned_dgd(other):
+                continue
+            if other.iterations > 1:
+                raise dgd_runs.GpuBudgetError(
+                    f"test {other.name!r}: ai_dynamo_k8s supports iterations = 1 only; refusing to create"
+                )
+            spec = cast(AIDynamoK8sJsonGenStrategy, self.get_json_gen_strategy(k8s_system, other)).render()
+            templates = dgd_runs.read_claim_templates(
+                k8s_system.custom_objects_api, k8s_system.default_namespace, dgd_runs.claim_template_names(spec)
+            )
+            limit = parse_time_limit(other.time_limit).total_seconds() if other.time_limit else None
+            planned.append((other.name, limit, spec, templates))
+        total = dgd_runs.check_scenario_budget(system_out, self.test_scenario.name, planned)
+        logging.info(f"Scenario {self.test_scenario.name!r} may spend {total:.4g} GPU-h of its approval")
+        self._scenario_budget_checked = True
 
     def _create_dgd_and_record_failure(
         self,
@@ -172,6 +209,7 @@ class KubernetesRunner(BaseRunner):
         make_job: Callable[[dict], KubernetesJob],
         t0: datetime.datetime,
         gpu_count: int,
+        approval: Path,
     ) -> dict:
         k8s_system = cast(KubernetesSystem, self.system)
         accepted_job: KubernetesJob | None = None
@@ -185,7 +223,7 @@ class KubernetesRunner(BaseRunner):
                 tmp = path.with_suffix(".json.tmp")
                 tmp.write_text(json.dumps(created, indent=2, default=str))
                 tmp.replace(path)
-                assert tr.time_limit  # checked with the GPU-hour cap when the runner was created
+                assert tr.time_limit  # checked with the GPU-hour cap at create (_create_owned_dgd)
                 record = dgd_runs.new_record(
                     created=created,
                     system=k8s_system,
@@ -194,6 +232,8 @@ class KubernetesRunner(BaseRunner):
                     time_limit_seconds=parse_time_limit(tr.time_limit).total_seconds(),
                     gpu_count=gpu_count,
                     output_path=tr.output_path,
+                    run_name=self.test_scenario.name,
+                    approval=approval,
                 )
                 dgd_runs.save_record(record)
             except Exception:
@@ -213,6 +253,8 @@ class KubernetesRunner(BaseRunner):
                 except Exception:
                     logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' (uid={uid}); delete it by hand")
                 raise
+            # Outside the try: a failed spawn never fails the run (it only logs; the wake reaper still covers it).
+            dgd_runs.spawn_deadline_reap(record)
 
         try:
             if deadline is None:

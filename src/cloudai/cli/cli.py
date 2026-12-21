@@ -351,10 +351,24 @@ def list(type: str, verbose: bool):
     default=None,
     help="Close one open record by hand, only after verifying its DGD is absent (404 or another UID).",
 )
-def reap_dgds(index: Path | None, mark_done: str | None):
+@click.option("--uid", default=None, help="Reap this record only (a done record is a no-op).")
+@click.option(
+    "--not-before",
+    "not_before",
+    default=None,
+    metavar="ISO8601",
+    help="With --uid: wait until this time (with a UTC offset) before reaping.",
+)
+def reap_dgds(index: Path | None, mark_done: str | None, uid: str | None, not_before: str | None):
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
+    import datetime
+
     from cloudai.systems.kubernetes import dgd_runs
 
+    if mark_done and uid:
+        raise click.UsageError("--mark-done and --uid are exclusive")
+    if not_before and not uid:
+        raise click.UsageError("--not-before needs --uid")
     if mark_done:
         try:
             logging.info(dgd_runs.close_record(mark_done, index))
@@ -362,7 +376,62 @@ def reap_dgds(index: Path | None, mark_done: str | None):
             logging.error(f"Not closing {mark_done}: {type(exc).__name__}: {exc}")
             exit(1)
         exit(0)
-    problems = dgd_runs.reap(index)
+    if uid:
+        when = None
+        if not_before:
+            try:
+                when = datetime.datetime.fromisoformat(not_before)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--not-before") from exc
+            if when.tzinfo is None:
+                raise click.BadParameter("needs a UTC offset", param_hint="--not-before")
+        problems = dgd_runs.reap_uid(uid, index, when)
+    else:
+        problems = dgd_runs.reap(index)
     for problem in problems:
         logging.error(problem)
     exit(1 if problems else 0)
+
+
+@main.command()
+@click.option("--run-name", required=True, help="The scenario's name (name in the test scenario TOML).")
+@click.option(
+    "--output-dir",
+    required=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="The --output-dir the run will be given; the approval is written there and read from there only.",
+)
+@click.option("--gpu-count", required=True, type=click.IntRange(min=1), help="Most GPUs one DGD may request.")
+@click.option(
+    "--hard-stop-gpu-hours",
+    required=True,
+    type=click.FloatRange(min=0, min_open=True),
+    help="Cap on the sum over the scenario's tests of time_limit x DGD GPUs.",
+)
+@click.option("--approved-by", required=True, help="Who approved the GPU spend.")
+@click.option("--decision-reference", required=True, help="Where the decision is recorded.")
+def approval_write(
+    run_name: str,
+    output_dir: Path,
+    gpu_count: int,
+    hard_stop_gpu_hours: float,
+    approved_by: str,
+    decision_reference: str,
+):
+    """Write gpu-approval.json for one ai_dynamo_k8s run (atomic; never overwrites an existing file)."""
+    from cloudai.systems.kubernetes import dgd_runs
+
+    try:
+        path = dgd_runs.write_approval(
+            output_dir=output_dir,
+            run_name=run_name,
+            gpu_count=gpu_count,
+            hard_stop_gpu_hours=hard_stop_gpu_hours,
+            approved_by=approved_by,
+            decision_reference=decision_reference,
+        )
+    except (OSError, ValueError) as exc:
+        logging.error(f"Not writing the approval: {type(exc).__name__}: {exc}")
+        exit(1)
+    logging.info(f"Wrote {path}")
+    exit(0)

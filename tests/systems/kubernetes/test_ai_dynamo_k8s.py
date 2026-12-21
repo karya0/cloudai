@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict
 from cloudai.cli.cli import handle_dry_run_and_run
 from cloudai.core import JobStatusResult, TestRun, TestScenario, TestScenarioParser
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
-from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
+from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem, dgd_runs
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import CLEANUP_REQUEST_TIMEOUT, DGD_NAME_LABEL, DgdCleanupError
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
@@ -49,13 +49,23 @@ RUN_ID = "0123456789abcdef0123456789abcdef"
 SELECTOR = f"{DGD_NAME_LABEL}=my-graph,{RUN_ID_LABEL}={RUN_ID}"
 
 
+def approve(out: Path, run_name: str) -> Path:
+    """A bound approval for scenario run_name in out, replacing any earlier one."""
+    (out / "gpu-approval.json").unlink(missing_ok=True)
+    return dgd_runs.write_approval(
+        output_dir=out,
+        run_name=run_name,
+        gpu_count=8,
+        hard_stop_gpu_hours=8.0,
+        approved_by="test",
+        decision_reference="test",
+    )
+
+
 @pytest.fixture(autouse=True)
 def gpu_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An approval that fits every owned run here (k8s_system.output_path is tmp_path / 'output')."""
-    out = tmp_path / "output"
-    out.mkdir(exist_ok=True)
-    approval = out / "gpu-approval.json"
-    approval.write_text(json.dumps({"gpu_count": 8, "hard_stop_gpu_hours": 8.0}))
+    approval = approve(tmp_path / "output", "s")
     monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.COPY_RETRY_DELAYS", (0, 0, 0))
     return approval
 
@@ -1015,6 +1025,7 @@ class ExampleDriverArgs(BaseModel):
 @pytest.fixture
 def driver_scenario(k8s_system: KubernetesSystem, tmp_path: Path) -> TestScenario:
     k8s_system.kube_context = "test-context"
+    approve(k8s_system.output_path, "scenario")
     scenario_file = tmp_path / "scenario.toml"
     scenario_file.write_text(
         f'''name = "scenario"

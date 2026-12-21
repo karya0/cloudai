@@ -40,10 +40,17 @@ T0 = datetime.datetime(2026, 12, 21, 8, 0, tzinfo=datetime.timezone.utc)
 AIPERF_SH = Path("src/cloudai/workloads/ai_dynamo_k8s/aiperf_k8s.sh")
 
 
-def write_approval(directory: Path, **fields: Any) -> Path:
+def write_approval(directory: Path, run_name: str = "s", **fields: Any) -> Path:
+    """An approval bound to scenario run_name and directory (fields override; a None value drops the field)."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "gpu-approval.json"
-    path.write_text(json.dumps(fields))
+    bound = {
+        "run_name": run_name,
+        "output_dir": str(directory.resolve()),
+        "dgd_safeguards_version": dgd_runs.DGD_SAFEGUARDS_VERSION,
+        **fields,
+    }
+    path.write_text(json.dumps({k: v for k, v in bound.items() if v is not None}))
     return path
 
 
@@ -87,16 +94,44 @@ def fake_clients(gets: list[Any], pods: list[Any] | None = None, delete: Any = N
 class TestGpuBudget:
     def test_exact_fit_from_real_approval_passes(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=0.3333333333333333)
-        assert dgd_runs.check_gpu_budget([tmp_path], 1200) == (tmp_path / "gpu-approval.json", 1)
+        assert dgd_runs.check_gpu_budget(tmp_path, "s", 1200) == (tmp_path.resolve() / "gpu-approval.json", 1)
 
-    def test_parent_dir_is_searched(self, tmp_path: Path) -> None:
+    def test_parent_dir_is_never_searched(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=2, hard_stop_gpu_hours=1.0)
-        assert dgd_runs.check_gpu_budget([tmp_path / "live", tmp_path], 1800)[1] == 2
+        (tmp_path / "live").mkdir()
+        with pytest.raises(dgd_runs.GpuBudgetError, match=r"No gpu-approval\.json in the run's output dir"):
+            dgd_runs.check_gpu_budget(tmp_path / "live", "s", 1800)
+
+    def test_approval_for_another_run_refuses(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, "other-scenario", gpu_count=2, hard_stop_gpu_hours=1.0)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="names run 'other-scenario', not this run 's'"):
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
+
+    def test_approval_for_another_output_dir_refuses(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=2, hard_stop_gpu_hours=1.0, output_dir="/elsewhere/results")
+        with pytest.raises(dgd_runs.GpuBudgetError, match="names output dir '/elsewhere/results'"):
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
+
+    @pytest.mark.parametrize(
+        "marker,match",
+        [(None, "has no dgd_safeguards_version"), (0, "has no dgd_safeguards_version")],
+    )
+    def test_missing_marker_refuses(self, tmp_path: Path, marker: Any, match: str) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0, dgd_safeguards_version=marker)
+        with pytest.raises(dgd_runs.GpuBudgetError, match=match):
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
+
+    @pytest.mark.parametrize("delta,word", [(-1, "older"), (1, "newer")])
+    def test_other_marker_refuses(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delta: int, word: str) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0)
+        monkeypatch.setattr(dgd_runs, "DGD_SAFEGUARDS_VERSION", dgd_runs.DGD_SAFEGUARDS_VERSION - delta)
+        with pytest.raises(dgd_runs.GpuBudgetError, match=f"{word} than this cloudai"):
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
 
     def test_over_cap_refuses(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=2, hard_stop_gpu_hours=1.0)
         with pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
-            dgd_runs.check_gpu_budget([tmp_path], 1801)
+            dgd_runs.check_gpu_budget(tmp_path, "s", 1801)
 
     @pytest.mark.parametrize(
         "fields,match",
@@ -110,16 +145,16 @@ class TestGpuBudget:
     def test_missing_or_bad_field_refuses(self, tmp_path: Path, fields: dict, match: str) -> None:
         write_approval(tmp_path, **fields)
         with pytest.raises(dgd_runs.GpuBudgetError, match=match):
-            dgd_runs.check_gpu_budget([tmp_path], 60)
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
 
     def test_missing_file_refuses(self, tmp_path: Path) -> None:
         with pytest.raises(dgd_runs.GpuBudgetError, match=r"No gpu-approval\.json"):
-            dgd_runs.check_gpu_budget([tmp_path], 60)
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
 
     def test_missing_time_limit_refuses(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0)
         with pytest.raises(dgd_runs.GpuBudgetError, match="time_limit"):
-            dgd_runs.check_gpu_budget([tmp_path], None)
+            dgd_runs.check_gpu_budget(tmp_path, "s", None)
 
 
 class TestRunRecord:
@@ -208,18 +243,18 @@ class TestDgdGpuCount:
     def test_more_than_approved_refuses(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=10.0)
         with pytest.raises(dgd_runs.GpuBudgetError, match="requests 2 GPUs"):
-            dgd_runs.check_gpu_budget([tmp_path], 60, spec_with(comp(2, "1")))
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60, spec_with(comp(2, "1")))
 
     def test_hours_use_the_dgd_count(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=8, hard_stop_gpu_hours=1.0)
-        assert dgd_runs.check_gpu_budget([tmp_path], 3600, spec_with(comp(1, "1")))[1] == 1
+        assert dgd_runs.check_gpu_budget(tmp_path, "s", 3600, spec_with(comp(1, "1")))[1] == 1
         with pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
-            dgd_runs.check_gpu_budget([tmp_path], 3600, spec_with(comp(2, "1")))
+            dgd_runs.check_gpu_budget(tmp_path, "s", 3600, spec_with(comp(2, "1")))
 
     def test_no_gpu_request_refuses(self, tmp_path: Path) -> None:
         write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0)
         with pytest.raises(dgd_runs.GpuBudgetError, match="no GPUs"):
-            dgd_runs.check_gpu_budget([tmp_path], 60, spec_with(comp(1, None)))
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60, spec_with(comp(1, None)))
 
 
 def dra_comp(name: str, replicas: int | None, *claims: str) -> dict:
@@ -440,6 +475,146 @@ class TestMarkDone:
         assert result.exit_code == 1
 
 
+class TestApprovalWrite:
+    def args(self, out: Path, **over: Any) -> dict[str, Any]:
+        return {
+            "output_dir": out,
+            "run_name": "s",
+            "gpu_count": 2,
+            "hard_stop_gpu_hours": 1.0,
+            "approved_by": "Kapil",
+            "decision_reference": "ref",
+            **over,
+        }
+
+    def test_written_approval_binds_the_run(self, tmp_path: Path) -> None:
+        path = dgd_runs.write_approval(**self.args(tmp_path / "exp"))
+        data = json.loads(path.read_text())
+        assert data["dgd_safeguards_version"] == dgd_runs.DGD_SAFEGUARDS_VERSION
+        assert (data["run_name"], data["output_dir"]) == ("s", str((tmp_path / "exp").resolve()))
+        assert dgd_runs.check_gpu_budget(tmp_path / "exp", "s", 1800) == (path, 2)
+        assert not [f for f in path.parent.iterdir() if f.name.endswith(".tmp")]
+
+    def test_refuses_to_overwrite(self, tmp_path: Path) -> None:
+        path = dgd_runs.write_approval(**self.args(tmp_path))
+        before = path.read_text()
+        with pytest.raises(FileExistsError):
+            dgd_runs.write_approval(**self.args(tmp_path, gpu_count=8))
+        assert path.read_text() == before
+
+    @pytest.mark.parametrize(
+        "over", [{"gpu_count": 0}, {"hard_stop_gpu_hours": float("inf")}, {"approved_by": " "}, {"run_name": ""}]
+    )
+    def test_refuses_bad_values(self, tmp_path: Path, over: dict) -> None:
+        with pytest.raises(ValueError):
+            dgd_runs.write_approval(**self.args(tmp_path, **over))
+        assert not (tmp_path / "gpu-approval.json").exists()
+
+    def test_cli(self, tmp_path: Path) -> None:
+        argv = [
+            "approval-write",
+            "--run-name=s",
+            f"--output-dir={tmp_path}",
+            "--gpu-count=2",
+            "--hard-stop-gpu-hours=1.5",
+            "--approved-by=Kapil",
+            "--decision-reference=ref",
+        ]
+        assert CliRunner().invoke(main, argv).exit_code == 0
+        assert json.loads((tmp_path / "gpu-approval.json").read_text())["hard_stop_gpu_hours"] == 1.5
+        assert CliRunner().invoke(main, argv).exit_code == 1
+
+
+class TestScenarioBudget:
+    def test_sum_over_tests_must_fit(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=2, hard_stop_gpu_hours=1.5)
+        one = ("a", 1800.0, spec_with(comp(1, "2")), None)
+        assert dgd_runs.check_scenario_budget(tmp_path, "s", [one]) == 1.0
+        with pytest.raises(dgd_runs.GpuBudgetError, match=r"sum over tests \(a 0.5 h x 2; b 0.5 h x 2\) = 2 GPU-h"):
+            dgd_runs.check_scenario_budget(tmp_path, "s", [one, ("b", *one[1:])])
+
+    def test_each_dgd_must_fit_gpu_count(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=10.0)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="requests 2 GPUs"):
+            dgd_runs.check_scenario_budget(tmp_path, "s", [("a", 60.0, spec_with(comp(1, "2")), None)])
+
+
+class TestDeadlineReap:
+    def test_spawn_is_detached_with_the_uid_and_deadline(self, tmp_path: Path, no_detached_reap: Mock) -> None:
+        index = tmp_path / "idx" / "dgd-runs.jsonl"
+        rec = record(tmp_path / "out", T0)
+        dgd_runs.spawn_deadline_reap(rec, index)
+        (argv,), kwargs = no_detached_reap.call_args
+        logs = index.parent / "logs"
+        assert argv[1:] == [
+            "-m",
+            "cloudai",
+            "--log-file",
+            str(logs / f"reap-{UID}.debug.log"),
+            "reap-dgds",
+            "--index",
+            str(index),
+            "--uid",
+            UID,
+            "--not-before",
+            T0.isoformat(),
+        ]
+        assert kwargs["start_new_session"] is True and kwargs["close_fds"] is True
+        assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["stderr"] == subprocess.STDOUT
+        assert kwargs["stdout"].name == str(logs / f"reap-{UID}.log")
+
+    def test_spawn_failure_never_raises(self, tmp_path: Path, no_detached_reap: Mock) -> None:
+        no_detached_reap.side_effect = OSError("no fork")
+        dgd_runs.spawn_deadline_reap(record(tmp_path / "out", T0), tmp_path / "dgd-runs.jsonl")
+
+    def test_reaps_only_its_uid(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        dgd_runs.save_record(record(tmp_path / "b", T0, uid=OTHER_UID), index)
+        custom, core = fake_clients([not_found(), not_found()])
+        seen: list[str] = []
+
+        def clients_for(r: dict) -> tuple[Mock, Mock]:
+            seen.append(r["uid"])
+            return custom, core
+
+        assert dgd_runs.reap_uid(UID, index, clients_for=clients_for) == []
+        latest = dgd_runs.latest_records(index)
+        assert seen == [UID] and latest[UID]["status"] == "done" and latest[OTHER_UID]["status"] == "open"
+
+    def test_already_done_is_a_no_op(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0, status="done"), index)
+        before = index.read_text()
+        assert dgd_runs.reap_uid(UID, index, clients_for=Mock(side_effect=AssertionError("touched"))) == []
+        assert index.read_text() == before
+
+    def test_waits_until_not_before(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        clock = [T0 - datetime.timedelta(seconds=150)]
+        slept: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            clock[0] += datetime.timedelta(seconds=seconds)
+
+        custom, core = fake_clients([not_found(), not_found()])
+        problems = dgd_runs.reap_uid(
+            UID, index, T0, clients_for=lambda r: (custom, core), sleep=sleep, now=lambda: clock[0]
+        )
+        assert problems == [] and slept == [60.0, 60.0, 30.0]
+        assert dgd_runs.latest_records(index)[UID]["status"] == "done"
+
+    def test_cli_uid_and_not_before(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0, status="done"), index)
+        base = ["reap-dgds", "--index", str(index), "--uid", UID]
+        assert CliRunner().invoke(main, [*base, "--not-before", T0.isoformat()]).exit_code == 0
+        assert CliRunner().invoke(main, [*base, "--not-before", "2026-12-21T08:00:00"]).exit_code == 2
+        assert CliRunner().invoke(main, ["reap-dgds", "--not-before", T0.isoformat()]).exit_code == 2
+
+
 @pytest.fixture
 def owned_scenario(base_tr: TestRun) -> TestScenario:
     base_tr.test = AIDynamoK8sTestDefinition(
@@ -522,6 +697,71 @@ class TestRunnerIntegration:
         t0 = datetime.datetime.fromisoformat(rec["t0"])
         assert datetime.datetime.fromisoformat(rec["deadline"]) - t0 == datetime.timedelta(minutes=30)
         assert json.loads(isolated_dgd_runs_index.read_text().splitlines()[-1]) == rec
+
+    def test_scenario_sum_over_cap_refuses_before_any_create(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        # Each test alone fits (0.5 h x 4 GPUs = 2 GPU-h <= 3); the two together (4 GPU-h) do not.
+        write_approval(k8s_system.output_path, gpu_count=8, hard_stop_gpu_hours=3.0)
+        second = deepcopy(owned_scenario.test_runs[0])
+        second.name = "second"
+        owned_scenario.test_runs.append(second)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with patch.object(dgd_runs, "reap", return_value=[]), pytest.raises(dgd_runs.GpuBudgetError, match="sum over"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_later_creates_of_the_same_run_share_the_cap(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        # As DSE steps do: the same runner creates again. Each create alone fits (2 GPU-h <= 3), two do not.
+        write_approval(k8s_system.output_path, gpu_count=8, hard_stop_gpu_hours=3.0)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        tr = owned_scenario.test_runs[0]
+        created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
+        with patch.object(dgd_runs, "reap", return_value=[]):
+            self.submit(runner, tr, self.create_with(created))
+            create = Mock()
+            with pytest.raises(dgd_runs.GpuBudgetError, match="already committed by this run"):
+                self.submit(runner, tr, create)
+        create.assert_not_called()
+
+    def test_approval_bound_to_another_run_refuses(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        write_approval(k8s_system.output_path, "another-scenario", gpu_count=8, hard_stop_gpu_hours=8.0)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with patch.object(dgd_runs, "reap", return_value=[]), pytest.raises(dgd_runs.GpuBudgetError, match="names run"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_approval_in_parent_dir_only_refuses(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        write_approval(k8s_system.output_path.parent, gpu_count=8, hard_stop_gpu_hours=8.0)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with patch.object(dgd_runs, "reap", return_value=[]), pytest.raises(dgd_runs.GpuBudgetError, match="No gpu-"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_create_records_marker_and_schedules_the_deadline_reap(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path, no_detached_reap: Mock
+    ) -> None:
+        self.approve(k8s_system)
+        no_detached_reap.side_effect = OSError("no fork")  # a failed spawn does not fail the run
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        tr = owned_scenario.test_runs[0]
+        created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
+        with patch.object(dgd_runs, "reap", return_value=[]):
+            self.submit(runner, tr, self.create_with(created))
+        rec = json.loads((tr.output_path / "dgd-run.json").read_text())
+        assert (rec["dgd_safeguards_version"], rec["run_name"]) == (dgd_runs.DGD_SAFEGUARDS_VERSION, "s")
+        assert rec["approval"] == str(k8s_system.output_path.resolve() / "gpu-approval.json")
+        (argv,), _ = no_detached_reap.call_args
+        assert argv[argv.index("--uid") + 1] == UID and argv[argv.index("--not-before") + 1] == rec["deadline"]
 
     def submit(self, runner: KubernetesRunner, tr: TestRun, create: Mock) -> None:
         with patch.object(KubernetesSystem, "create_owned_dgd", create):

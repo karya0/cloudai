@@ -17,6 +17,7 @@
 import csv
 from pathlib import Path
 from typing import Callable
+from unittest.mock import Mock
 
 import pytest
 import toml
@@ -40,6 +41,16 @@ def isolated_dgd_runs_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     index = tmp_path / "dgd-runs.jsonl"
     monkeypatch.setenv("CLOUDAI_DGD_RUNS_INDEX", str(index))
     return index
+
+
+@pytest.fixture(autouse=True)
+def no_detached_reap(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Never start the detached deadline reaper from tests; the mock records the spawn instead."""
+    from cloudai.systems.kubernetes import dgd_runs
+
+    popen = Mock(return_value=Mock(pid=4242))
+    monkeypatch.setattr(dgd_runs, "_popen", popen)
+    return popen
 
 
 @pytest.fixture(scope="session", autouse=True)
