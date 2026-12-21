@@ -995,6 +995,12 @@ def _route(ctx: DriverContext, stage: str, worker_id: int) -> dict[str, str]:
     return route
 
 
+_JOIN_BASIS = (
+    "native hash (key[48:64]) + zero group suffix; hash bytes [0:48] not compared "
+    "(no full-key source in this twin; ruling reasoner-20261221T234819Z)"
+)
+
+
 def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation: str, hashes: list[int]) -> dict:
     """Join the warm read: router Guard selection, Worker fetch and delivery, Guard source completion (r24 score.py)."""
     warm, cold = _route(ctx, "warm", worker_id)["request_id"], _route(ctx, "cold", worker_id)["request_id"]
@@ -1075,8 +1081,9 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
     _require(
         len(delivered) == len(hashes)
         and all(re.fullmatch(r"[0-9a-f]{72}", key) for key in delivered)
-        and {int(key[48:64], 16) for key in delivered} == set(hashes),
-        "remote_deliver keys are not the seeded native hashes",
+        and {int(key[48:64], 16) for key in delivered} == set(hashes)
+        and all(key[64:72] == "00000000" for key in delivered),
+        "remote_deliver keys are not the seeded native hashes with a zero group suffix",
     )
     source = _one(
         [
@@ -1100,6 +1107,7 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
         "bytes": int(transfer["bytes"]),
         "target": keys["target"],
         "keys": keys["block_keys"],
+        "join": _JOIN_BASIS,
     }
 
 

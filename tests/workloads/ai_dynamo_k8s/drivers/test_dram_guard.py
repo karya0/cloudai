@@ -622,6 +622,26 @@ def _drop(marker):
 _FOREIGN = ":".join(f"{n:072x}" for n in range(1, 5))
 
 
+def _edit_keys(line, fn):
+    if "remote_deliver_keys" not in line:
+        return line
+    head, keys = line.split("block_keys=")
+    rest = keys.split(" ", 1)
+    new = ":".join(fn(k) for k in rest[0].split(":"))
+    return head + "block_keys=" + new + (" " + rest[1] if len(rest) > 1 else "")
+
+
+def test_guard_served_stays_proven_with_altered_hash_prefix_and_names_the_join(monkeypatch, tmp_path):
+    # Bytes [0:48] are not compared: altering them keeps the claim PROVEN, and the detail names that limit.
+    edit = lambda t: "\n".join(_edit_keys(line, lambda k: "f" * 48 + k[48:]) for line in t.splitlines())  # noqa: E731
+    _, claims = _replay(monkeypatch, tmp_path, worker_edit=edit)
+
+    assert claims["Guard served"]["status"] == "PROVEN"
+    join = claims["Guard served"]["detail"]["join"]
+    assert "native hash (key[48:64]) + zero group suffix" in join
+    assert "hash bytes [0:48] not compared" in join
+
+
 @pytest.mark.parametrize(
     ("edit", "bump", "failed", "reason"),
     [
@@ -658,6 +678,13 @@ _FOREIGN = ":".join(f"{n:072x}" for n in range(1, 5))
             0,
             "Guard served",
             "not the seeded native hashes",
+        ),
+        (
+            # Native hashes kept, but every delivered key has a nonzero group suffix.
+            lambda t: "\n".join(_edit_keys(line, lambda k: k[:64] + "00000001") for line in t.splitlines()),
+            0,
+            "Guard served",
+            "zero group suffix",
         ),
     ],
 )
