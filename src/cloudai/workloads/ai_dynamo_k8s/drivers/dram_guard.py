@@ -996,8 +996,9 @@ def _route(ctx: DriverContext, stage: str, worker_id: int) -> dict[str, str]:
 
 
 _JOIN_BASIS = (
-    "native hash (key[48:64]) + zero group suffix; hash bytes [0:48] not compared "
-    "(no full-key source in this twin; ruling reasoner-20261221T234819Z)"
+    "native hash (key[48:64]) + zero group suffix (key[64:72]); hash bytes [0:48] not compared: "
+    "no seed-time full-key source in KVCR v2 (twin Guard has no inventory sink); "
+    "ruling reasoner-20261221T234819Z"
 )
 
 

@@ -639,7 +639,8 @@ def test_guard_served_stays_proven_with_altered_hash_prefix_and_names_the_join(m
     assert claims["Guard served"]["status"] == "PROVEN"
     join = claims["Guard served"]["detail"]["join"]
     assert "native hash (key[48:64]) + zero group suffix" in join
-    assert "hash bytes [0:48] not compared" in join
+    assert "[0:48] not compared" in join
+    assert "no seed-time full-key source in KVCR v2" in join
 
 
 @pytest.mark.parametrize(
