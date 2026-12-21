@@ -352,6 +352,39 @@ def _parse_not_before(value: str) -> datetime.datetime:
     return when
 
 
+def _check_reap_args(
+    mark_done: str | None,
+    uid: str | None,
+    not_before: str | None,
+    reap_now: bool,
+    kube_context: str | None,
+    namespace: str | None,
+    reap_log_file: Path | None,
+) -> None:
+    """Usage errors for reap-dgds, before anything is reaped: empty values, bad combinations, unwritable log file."""
+    for flag, value in (
+        ("--uid", uid),
+        ("--not-before", not_before),
+        ("--namespace", namespace),
+        ("--kube-context", kube_context),
+        ("--log-file", None if reap_log_file is None else str(reap_log_file)),
+    ):
+        if value is not None and (not value.strip() or (flag == "--log-file" and value == ".")):
+            raise click.UsageError(f"{flag} must not be empty")
+    if mark_done and uid is not None:
+        raise click.UsageError("--mark-done and --uid are exclusive")
+    if (not_before is not None or reap_now or kube_context is not None or namespace is not None) and uid is None:
+        raise click.UsageError("--not-before, --now, --kube-context and --namespace need --uid")
+    if not_before is not None and reap_now:
+        raise click.UsageError("--now and --not-before are exclusive")
+    if reap_log_file is not None:
+        try:
+            reap_log_file.parent.mkdir(parents=True, exist_ok=True)
+            reap_log_file.open("a").close()
+        except OSError as exc:
+            raise click.UsageError(f"--log-file {reap_log_file} is not writable: {exc}") from exc
+
+
 @main.command()
 @click.option(
     "--index",
@@ -403,15 +436,9 @@ def reap_dgds(
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
     from cloudai.systems.kubernetes import dgd_runs
 
-    if reap_log_file:
-        reap_log_file.parent.mkdir(parents=True, exist_ok=True)
+    _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file)
+    if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
-    if mark_done and uid:
-        raise click.UsageError("--mark-done and --uid are exclusive")
-    if (not_before or reap_now or kube_context or namespace) and not uid:
-        raise click.UsageError("--not-before, --now, --kube-context and --namespace need --uid")
-    if not_before and reap_now:
-        raise click.UsageError("--now and --not-before are exclusive")
     if mark_done:
         try:
             logging.info(dgd_runs.close_record(mark_done, index))
@@ -419,8 +446,8 @@ def reap_dgds(
             logging.error(f"Not closing {mark_done}: {type(exc).__name__}: {exc}")
             exit(1)
         exit(0)
-    if uid:
-        when = _parse_not_before(not_before) if not_before else None
+    if uid is not None:
+        when = _parse_not_before(not_before) if not_before is not None else None
         problems = dgd_runs.reap_uid(uid, index, when, force=reap_now, kube_context=kube_context, namespace=namespace)
     else:
         problems = dgd_runs.reap(index)

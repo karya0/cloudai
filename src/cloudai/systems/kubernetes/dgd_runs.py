@@ -54,6 +54,7 @@ from .kubernetes_job import RUN_ID_LABEL
 from .kubernetes_system import (
     CLEANUP_REQUEST_TIMEOUT,
     DGD_NAME_LABEL,
+    DRIVER_CLEANUP_TIMEOUT,
     KubernetesSystem,
     _retry_transient,
     api_clients,
@@ -453,7 +454,7 @@ def spawn_deadline_reap(record: dict[str, Any], index: Path | None = None) -> No
     """
     uid = record.get("uid")
     try:
-        path = index or index_path()
+        path = (index or index_path()).absolute()
         logs = path.parent / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         argv = [
@@ -493,10 +494,12 @@ def spawn_deadline_reap(record: dict[str, Any], index: Path | None = None) -> No
 def cleanup_command(record: dict[str, Any], index: Path | None = None) -> str:
     """One copy-pasteable, idempotent command that removes this graph now, by its recorded UID only."""
     path = (index or index_path()).absolute()
-    script = Path(sys.executable).with_name("cloudai")
     return shlex.join(
         [
-            str(script) if script.is_file() else "cloudai",
+            # Never a bare `cloudai` (PATH-dependent): this interpreter, as the detached reaper. Host/venv-specific.
+            sys.executable,
+            "-m",
+            "cloudai",
             "reap-dgds",
             "--uid",
             record["uid"],
@@ -518,9 +521,16 @@ def write_cleanup_command(record: dict[str, Any], index: Path | None = None) -> 
     try:
         line = cleanup_command(record, index)
         path = Path(record["output_path"]) / CLEANUP_FILE_NAME
-        logging.info(f"Cleanup command (also in {path}): {line}")
-        with path.open("x") as f:
-            f.write(line + "\n")
+        try:
+            with path.open("x") as f:
+                f.write(line + "\n")
+        except FileExistsError:
+            if path.read_text().strip() != line:
+                logging.error(f"{path} already exists with a different command; not overwritten. Use: {line}")
+                return
+        logging.info(
+            f"Cleanup command (also in {path}; works from this host and venv only, it uses {sys.executable}): {line}"
+        )
     except Exception:
         logging.exception(f"FAILED to write the cleanup command of DGD uid={record.get('uid')}")
 
@@ -633,7 +643,8 @@ def reap_record(record: dict[str, Any], clients: Clients) -> str | None:
             raise
         deleted = "deleted by UID precondition"
     try:
-        wait_for_dgd_removal(custom, core_v1, ns, name, version, uid, selector)
+        # Twice the base budget, as in the in-process cleanup: rev2's graph took longer than 60 s to disappear.
+        wait_for_dgd_removal(custom, core_v1, ns, name, version, uid, selector, timeout=2 * DRIVER_CLEANUP_TIMEOUT)
     except TimeoutError as exc:
         logging.error(f"DGD '{name}' (uid={uid}) in {ns}: {exc}; record stays open")
         return None
@@ -664,6 +675,10 @@ def _reap_if_due(
         logging.error(f"Reaping DGD '{rec.get('name')}' (uid={rec.get('uid')}) failed: {type(exc).__name__}: {exc}")
         note, reason = None, f"{type(exc).__name__}: {exc}"
     if note is None:
+        try:
+            logging.error(f"Removal not verified; run this to retry by UID: {cleanup_command(rec, index)}")
+        except Exception:
+            logging.exception("Could not build the cleanup command")
         return _describe(rec, reason)
     logging.info(f"DGD '{rec['name']}' (uid={rec['uid']}) in {rec['namespace']}: {note}")
     mark_done(rec, note, index)

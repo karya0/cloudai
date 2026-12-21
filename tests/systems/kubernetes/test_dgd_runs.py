@@ -18,6 +18,7 @@ import datetime
 import json
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -122,8 +123,10 @@ class TestGpuBudget:
         with pytest.raises(dgd_runs.GpuBudgetError, match=match):
             dgd_runs.check_gpu_budget(tmp_path, "s", 60)
 
-    def test_safeguards_version_is_2(self) -> None:
-        assert dgd_runs.DGD_SAFEGUARDS_VERSION == 2
+    def test_v1_approval_is_refused(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0, dgd_safeguards_version=1)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="older than this cloudai"):
+            dgd_runs.check_gpu_budget(tmp_path, "s", 60)
 
     @pytest.mark.parametrize("delta,word", [(-1, "older"), (1, "newer")])
     def test_other_marker_refuses(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delta: int, word: str) -> None:
@@ -633,26 +636,119 @@ class TestDeadlineReap:
         line = (tmp_path / "a" / "CLEANUP.txt").read_text()
         assert line.count("\n") == 1 and dgd_runs.cleanup_command(rec, index) == line.strip()
         argv = shlex.split(line)
-        assert argv[1:5] == ["reap-dgds", "--uid", UID, "--now"]
+        assert argv[3:7] == ["reap-dgds", "--uid", UID, "--now"]
         assert argv[argv.index("--kube-context") + 1] == "ctx-a" and argv[argv.index("--namespace") + 1] == "ns-a"
         log = Path(argv[argv.index("--log-file") + 1])
         assert log.is_absolute() and Path(argv[argv.index("--index") + 1]) == index.absolute()
         custom, core = fake_clients([live(), not_found()])
         with patch.object(dgd_runs, "api_clients", return_value=(core, None, custom)) as clients:
-            early = CliRunner().invoke(main, [a for a in argv[1:] if a != "--now"])
+            early = CliRunner().invoke(main, [a for a in argv[3:] if a != "--now"])
             assert early.exit_code == 0 and dgd_runs.latest_records(index)[UID]["status"] == "open"
             custom.delete_namespaced_custom_object.assert_not_called()
-            result = CliRunner().invoke(main, argv[1:])
+            result = CliRunner().invoke(main, argv[3:])
             assert result.exit_code == 0, result.output
             assert custom.delete_namespaced_custom_object.call_args.kwargs["body"].preconditions.uid == UID
             assert clients.call_args.args == (Path("/kubeconfig"), "ctx-a")
             assert dgd_runs.latest_records(index)[UID]["status"] == "done"
-            again = CliRunner().invoke(main, argv[1:])
+            again = CliRunner().invoke(main, argv[3:])
         assert again.exit_code == 0 and "already absent" in again.output and "already absent" in log.read_text()
         assert custom.delete_namespaced_custom_object.call_count == 1
-        wrong = [*argv[1:], "--namespace", "ns-b"]
+        wrong = [*argv[3:], "--namespace", "ns-b"]
         assert CliRunner().invoke(main, wrong).exit_code == 1
         assert not (tmp_path / "debug.log").exists()  # the default top-level log file is never opened
+
+    def test_log_file_is_appended_not_truncated(self, tmp_path: Path) -> None:
+        index, log = tmp_path / "index.jsonl", tmp_path / "logs" / "r.log"
+        dgd_runs.save_record(record(tmp_path / "a", T0, status="done"), index)
+        log.parent.mkdir()
+        log.write_text("PRIOR\n")
+        args = ["reap-dgds", "--log-file", str(log), "--index", str(index), "--uid", UID, "--now"]
+        assert CliRunner().invoke(main, args).exit_code == 0
+        text = log.read_text()
+        assert text.startswith("PRIOR\n") and "already absent" in text
+
+    def test_now_with_unknown_uid_fails(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        args = ["reap-dgds", "--index", str(index), "--uid", "no-such-uid", "--now"]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 1 and "No run record with uid no-such-uid" in result.output
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--uid", ""],
+            ["--uid", " "],
+            ["--uid", UID, "--not-before", ""],
+            ["--uid", UID, "--now", "--not-before", ""],
+            ["--namespace", ""],
+            ["--kube-context", ""],
+            ["--uid", UID, "--kube-context", " "],
+            ["--uid", UID, "--log-file", ""],
+        ],
+    )
+    def test_empty_values_are_usage_errors_before_reaping(self, tmp_path: Path, extra: list[str]) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        with patch.object(dgd_runs, "api_clients") as clients:
+            result = CliRunner().invoke(main, ["reap-dgds", "--index", str(index), *extra])
+        assert result.exit_code == 2, result.output
+        clients.assert_not_called()
+        assert dgd_runs.latest_records(index)[UID]["status"] == "open"
+
+    def test_unwritable_log_file_is_refused(self, tmp_path: Path) -> None:
+        blocker = tmp_path / "blocker"
+        blocker.write_text("x")
+        args = ["reap-dgds", "--log-file", str(blocker / "r.log"), "--index", str(tmp_path / "i.jsonl")]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2 and "not writable" in result.output
+
+    @pytest.mark.parametrize("force", [True, False])
+    def test_removal_wait_is_doubled_for_now_and_deadline(self, tmp_path: Path, force: bool) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        custom, core = fake_clients([not_found()])
+        with patch.object(dgd_runs, "wait_for_dgd_removal") as wait:
+            problems = dgd_runs.reap_uid(UID, index, clients_for=lambda r: (custom, core), force=force)
+        assert problems == []
+        assert wait.call_args.kwargs["timeout"] == 2 * dgd_runs.DRIVER_CLEANUP_TIMEOUT
+
+    def test_unverified_removal_logs_the_cleanup_command(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        index = tmp_path / "index.jsonl"
+        rec = record(tmp_path / "a", T0)
+        dgd_runs.save_record(rec, index)
+        custom, core = fake_clients([not_found()])
+        with patch.object(dgd_runs, "wait_for_dgd_removal", side_effect=TimeoutError("still there")):
+            problems = dgd_runs.reap_uid(UID, index, clients_for=lambda r: (custom, core), force=True)
+        assert problems and dgd_runs.latest_records(index)[UID]["status"] == "open"
+        errors = [r for r in caplog.records if r.levelname == "ERROR" and "run this to retry" in r.getMessage()]
+        assert errors and dgd_runs.cleanup_command(rec, index) in errors[0].getMessage()
+
+    def test_stale_cleanup_file_is_not_reported_as_written(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        index = tmp_path / "index.jsonl"
+        rec = record(tmp_path / "a", T0)
+        (tmp_path / "a" / "CLEANUP.txt").write_text("some other command\n")
+        caplog.set_level("INFO")
+        dgd_runs.write_cleanup_command(rec, index)
+        assert (tmp_path / "a" / "CLEANUP.txt").read_text() == "some other command\n"
+        assert any(r.levelname == "ERROR" and "different command" in r.getMessage() for r in caplog.records)
+        assert not any("also in" in r.getMessage() for r in caplog.records)
+        caplog.clear()
+        (tmp_path / "b").mkdir()
+        rec_b = record(tmp_path / "b", T0)
+        dgd_runs.write_cleanup_command(rec_b, index)
+        dgd_runs.write_cleanup_command(rec_b, index)  # same command again: ok
+        assert not any(r.levelname == "ERROR" for r in caplog.records)
+
+    def test_cleanup_command_never_depends_on_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        argv = shlex.split(dgd_runs.cleanup_command(record(tmp_path / "a", T0), Path("rel-index.jsonl")))
+        assert argv[:3] == [sys.executable, "-m", "cloudai"] and argv[0] != "cloudai"
+        assert Path(argv[argv.index("--index") + 1]) == (tmp_path / "rel-index.jsonl").absolute()
 
 
 @pytest.fixture
