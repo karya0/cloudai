@@ -1057,6 +1057,8 @@ class KubernetesSystem(System):
         from .dgd_runs import CLEANUP_FILE_NAME, RUN_RECORD_FILE_NAME, cleanup_command
 
         out = job.test_run.output_path
+        if not (out / RUN_RECORD_FILE_NAME).is_file():
+            return  # no run record, so no by-UID command to name; the cleanup error itself is logged by the caller
         try:
             command = cleanup_command(json.loads((out / RUN_RECORD_FILE_NAME).read_text()))
             logging.error(

@@ -184,10 +184,3 @@ def test_cleanup_error_exits_1_without_traceback(monkeypatch: pytest.MonkeyPatch
     assert [r.getMessage() for r in errors] == [str(error)]
     assert errors[0].exc_info is None
 
-
-def test_unwritable_top_level_log_file_is_a_usage_error(tmp_path: Path):
-    blocker = tmp_path / "blocker"
-    blocker.write_text("x")
-    for bad in (blocker / "r.log", tmp_path / "missing-dir" / "r.log", tmp_path):
-        result = CliRunner().invoke(main, ["--log-file", str(bad), "list", "reports"])
-        assert result.exit_code == 2 and "not writable" in result.output

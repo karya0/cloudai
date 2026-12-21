@@ -18,7 +18,6 @@ import argparse
 import datetime
 import logging
 import logging.config
-import os
 import signal
 import types
 from pathlib import Path
@@ -203,11 +202,6 @@ single_sbatch_opt = click.option(
 @click.version_option(prog_name="CloudAI")
 def main(log_file, log_level):
     """CloudAI is a benchmark framework focused on grading Data Center scale AI systems."""
-    # The file handler is delayed (opened at the first record), so an unwritable path would lose the log silently.
-    # Checked without creating the file: a subcommand may reconfigure logging and never open this one.
-    path = Path(log_file).absolute()
-    if not os.access(path if path.exists() else path.parent, os.W_OK) or path.is_dir():
-        raise click.UsageError(f"--log-file {log_file} is not writable")
     setup_logging(log_file, log_level)
 
 
