@@ -183,4 +183,3 @@ def test_cleanup_error_exits_1_without_traceback(monkeypatch: pytest.MonkeyPatch
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert [r.getMessage() for r in errors] == [str(error)]
     assert errors[0].exc_info is None
-
