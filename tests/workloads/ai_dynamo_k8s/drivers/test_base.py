@@ -23,6 +23,7 @@ import pytest
 
 from cloudai.workloads.ai_dynamo_k8s.drivers import get_driver
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
+from cloudai.workloads.ai_dynamo_k8s.drivers.pods import pod_ready
 
 
 def test_deadline_and_cancellation(tmp_path: Path) -> None:
@@ -51,3 +52,15 @@ def test_deadline_and_cancellation(tmp_path: Path) -> None:
 def test_driver_names_are_allowlisted() -> None:
     with pytest.raises(ValueError, match="Unknown Dynamo driver"):
         get_driver("module:function")
+
+
+def test_pod_ready_needs_the_ready_condition_not_an_empty_status_list() -> None:
+    from kubernetes.client import V1ObjectMeta, V1Pod, V1PodCondition, V1PodStatus
+
+    def pod(conditions: list[V1PodCondition] | None) -> V1Pod:
+        status = V1PodStatus(phase="Running", container_statuses=[], conditions=conditions)
+        return V1Pod(metadata=V1ObjectMeta(name="p"), status=status)
+
+    assert not pod_ready(pod(None))
+    assert not pod_ready(pod([V1PodCondition(type="Ready", status="False")]))
+    assert pod_ready(pod([V1PodCondition(type="Ready", status="True")]))

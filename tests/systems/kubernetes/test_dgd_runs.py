@@ -16,6 +16,7 @@
 
 import datetime
 import json
+import shlex
 import subprocess
 from collections.abc import Callable
 from copy import deepcopy
@@ -120,6 +121,9 @@ class TestGpuBudget:
         write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0, dgd_safeguards_version=marker)
         with pytest.raises(dgd_runs.GpuBudgetError, match=match):
             dgd_runs.check_gpu_budget(tmp_path, "s", 60)
+
+    def test_safeguards_version_is_2(self) -> None:
+        assert dgd_runs.DGD_SAFEGUARDS_VERSION == 2
 
     @pytest.mark.parametrize("delta,word", [(-1, "older"), (1, "newer")])
     def test_other_marker_refuses(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delta: int, word: str) -> None:
@@ -341,7 +345,7 @@ class TestReaper:
     def test_404_is_absent_and_done(self, tmp_path: Path) -> None:
         custom, core = fake_clients([not_found(), not_found()])
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == [] and rec["status"] == "done" and rec["note"].startswith("absent (404)")
+        assert unresolved == [] and rec["status"] == "done" and rec["note"].startswith("already absent (404)")
         custom.delete_namespaced_custom_object.assert_not_called()
 
     def test_uid_mismatch_is_never_deleted(self, tmp_path: Path) -> None:
@@ -552,6 +556,8 @@ class TestDeadlineReap:
             "--log-file",
             str(logs / f"reap-{UID}.debug.log"),
             "reap-dgds",
+            "--log-file",
+            str(logs / f"reap-{UID}.debug.log"),
             "--index",
             str(index),
             "--uid",
@@ -613,6 +619,40 @@ class TestDeadlineReap:
         assert CliRunner().invoke(main, [*base, "--not-before", T0.isoformat()]).exit_code == 0
         assert CliRunner().invoke(main, [*base, "--not-before", "2026-12-21T08:00:00"]).exit_code == 2
         assert CliRunner().invoke(main, ["reap-dgds", "--not-before", T0.isoformat()]).exit_code == 2
+        assert CliRunner().invoke(main, [*base, "--now", "--not-before", T0.isoformat()]).exit_code == 2
+        assert CliRunner().invoke(main, ["reap-dgds", "--now"]).exit_code == 2
+
+    def test_cleanup_command_reaps_now_by_uid_then_is_idempotent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        index = tmp_path / "index.jsonl"
+        rec = record(tmp_path / "a", dgd_runs.utcnow() + datetime.timedelta(days=1))  # deadline not reached yet
+        dgd_runs.save_record(rec, index)
+        dgd_runs.write_cleanup_command(rec, index)
+        line = (tmp_path / "a" / "CLEANUP.txt").read_text()
+        assert line.count("\n") == 1 and dgd_runs.cleanup_command(rec, index) == line.strip()
+        argv = shlex.split(line)
+        assert argv[1:5] == ["reap-dgds", "--uid", UID, "--now"]
+        assert argv[argv.index("--kube-context") + 1] == "ctx-a" and argv[argv.index("--namespace") + 1] == "ns-a"
+        log = Path(argv[argv.index("--log-file") + 1])
+        assert log.is_absolute() and Path(argv[argv.index("--index") + 1]) == index.absolute()
+        custom, core = fake_clients([live(), not_found()])
+        with patch.object(dgd_runs, "api_clients", return_value=(core, None, custom)) as clients:
+            early = CliRunner().invoke(main, [a for a in argv[1:] if a != "--now"])
+            assert early.exit_code == 0 and dgd_runs.latest_records(index)[UID]["status"] == "open"
+            custom.delete_namespaced_custom_object.assert_not_called()
+            result = CliRunner().invoke(main, argv[1:])
+            assert result.exit_code == 0, result.output
+            assert custom.delete_namespaced_custom_object.call_args.kwargs["body"].preconditions.uid == UID
+            assert clients.call_args.args == (Path("/kubeconfig"), "ctx-a")
+            assert dgd_runs.latest_records(index)[UID]["status"] == "done"
+            again = CliRunner().invoke(main, argv[1:])
+        assert again.exit_code == 0 and "already absent" in again.output and "already absent" in log.read_text()
+        assert custom.delete_namespaced_custom_object.call_count == 1
+        wrong = [*argv[1:], "--namespace", "ns-b"]
+        assert CliRunner().invoke(main, wrong).exit_code == 1
+        assert not (tmp_path / "debug.log").exists()  # the default top-level log file is never opened
 
 
 @pytest.fixture
@@ -762,6 +802,7 @@ class TestRunnerIntegration:
         assert rec["approval"] == str(k8s_system.output_path.resolve() / "gpu-approval.json")
         (argv,), _ = no_detached_reap.call_args
         assert argv[argv.index("--uid") + 1] == UID and argv[argv.index("--not-before") + 1] == rec["deadline"]
+        assert (tr.output_path / "CLEANUP.txt").read_text().strip() == dgd_runs.cleanup_command(rec)
 
     def submit(self, runner: KubernetesRunner, tr: TestRun, create: Mock) -> None:
         with patch.object(KubernetesSystem, "create_owned_dgd", create):

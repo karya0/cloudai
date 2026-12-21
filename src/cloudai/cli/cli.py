@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import argparse
+import datetime
 import logging
 import logging.config
 import signal
@@ -88,13 +89,14 @@ def handle_dry_run_and_run(args: argparse.Namespace) -> int:
     return 0 if successful else 1
 
 
-def setup_logging(log_file: str, log_level: str) -> None:
+def setup_logging(log_file: str, log_level: str, mode: str = "w") -> None:
     """
     Configure logging for the application.
 
     Args:
         log_level (str): The logging level (e.g., DEBUG, INFO).
         log_file (str): The name of the log file.
+        mode (str): The log file's open mode ("w" truncates, "a" appends).
     """
     numeric_level = getattr(logging, log_level.upper(), None)
     if not isinstance(numeric_level, int):
@@ -119,7 +121,10 @@ def setup_logging(log_file: str, log_level: str) -> None:
                 "formatter": "standard",
                 "class": "logging.FileHandler",
                 "filename": log_file,
-                "mode": "w",
+                "mode": mode,
+                # Opened at the first record, so a subcommand that reconfigures logging (reap-dgds --log-file)
+                # never truncates the default ./debug.log first.
+                "delay": True,
             },
         },
         "loggers": {
@@ -337,6 +342,16 @@ def list(type: str, verbose: bool):
     cloudai.handlers.handle_list_registered_items(type, verbose)
 
 
+def _parse_not_before(value: str) -> datetime.datetime:
+    try:
+        when = datetime.datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--not-before") from exc
+    if when.tzinfo is None:
+        raise click.BadParameter("needs a UTC offset", param_hint="--not-before")
+    return when
+
+
 @main.command()
 @click.option(
     "--index",
@@ -359,16 +374,44 @@ def list(type: str, verbose: bool):
     metavar="ISO8601",
     help="With --uid: wait until this time (with a UTC offset) before reaping.",
 )
-def reap_dgds(index: Path | None, mark_done: str | None, uid: str | None, not_before: str | None):
+@click.option(
+    "--now",
+    "reap_now",
+    is_flag=True,
+    default=False,
+    help="With --uid: reap at once, before the deadline (exclusive with --not-before). Idempotent.",
+)
+@click.option("--kube-context", default=None, help="With --uid: refuse unless the record's kube context is this.")
+@click.option("--namespace", default=None, help="With --uid: refuse unless the record's namespace is this.")
+@click.option(
+    "--log-file",
+    "reap_log_file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Append this command's debug log to PATH (instead of the top-level --log-file).",
+)
+def reap_dgds(
+    index: Path | None,
+    mark_done: str | None,
+    uid: str | None,
+    not_before: str | None,
+    reap_now: bool,
+    kube_context: str | None,
+    namespace: str | None,
+    reap_log_file: Path | None,
+):
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
-    import datetime
-
     from cloudai.systems.kubernetes import dgd_runs
 
+    if reap_log_file:
+        reap_log_file.parent.mkdir(parents=True, exist_ok=True)
+        setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done and uid:
         raise click.UsageError("--mark-done and --uid are exclusive")
-    if not_before and not uid:
-        raise click.UsageError("--not-before needs --uid")
+    if (not_before or reap_now or kube_context or namespace) and not uid:
+        raise click.UsageError("--not-before, --now, --kube-context and --namespace need --uid")
+    if not_before and reap_now:
+        raise click.UsageError("--now and --not-before are exclusive")
     if mark_done:
         try:
             logging.info(dgd_runs.close_record(mark_done, index))
@@ -377,15 +420,8 @@ def reap_dgds(index: Path | None, mark_done: str | None, uid: str | None, not_be
             exit(1)
         exit(0)
     if uid:
-        when = None
-        if not_before:
-            try:
-                when = datetime.datetime.fromisoformat(not_before)
-            except ValueError as exc:
-                raise click.BadParameter(str(exc), param_hint="--not-before") from exc
-            if when.tzinfo is None:
-                raise click.BadParameter("needs a UTC offset", param_hint="--not-before")
-        problems = dgd_runs.reap_uid(uid, index, when)
+        when = _parse_not_before(not_before) if not_before else None
+        problems = dgd_runs.reap_uid(uid, index, when, force=reap_now, kube_context=kube_context, namespace=namespace)
     else:
         problems = dgd_runs.reap(index)
     for problem in problems:

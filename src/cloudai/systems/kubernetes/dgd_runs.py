@@ -23,7 +23,8 @@ index (append-only JSON lines, one write per line; the latest line per UID wins;
 only). The reaper deletes every open record past its deadline by UID precondition only, inside
 the recorded kubeconfig, context and namespace, verifies absence, then marks it done. It runs before each create,
 on demand (`cloudai reap-dgds`), from a wake hook, and as a detached one-shot per graph scheduled at create for its
-deadline (`cloudai reap-dgds --uid UID --not-before DEADLINE`), which survives the run's process dying.
+deadline (`cloudai reap-dgds --uid UID --not-before DEADLINE`), which survives the run's process dying. At create,
+<output dir>/CLEANUP.txt gets one self-contained `cloudai reap-dgds --uid UID --now ...` line for removal by hand.
 
 gpu-approval.json (written by `cloudai approval-write`) is read from the run's --output-dir only and must name the
 scenario and that directory. DGD_SAFEGUARDS_VERSION marks this safeguards line (cleanup-timeout, after 76ad23c6):
@@ -39,6 +40,7 @@ import json
 import logging
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -65,10 +67,11 @@ if TYPE_CHECKING:
 
 RUN_RECORD_FILE_NAME = "dgd-run.json"
 APPROVAL_FILE_NAME = "gpu-approval.json"
+CLEANUP_FILE_NAME = "CLEANUP.txt"
 INDEX_ENV = "CLOUDAI_DGD_RUNS_INDEX"
 DEFAULT_INDEX = "~/.cloudai/dgd-runs.jsonl"
 # Bump when a create-time safeguard changes; approvals stamped with another value are refused.
-DGD_SAFEGUARDS_VERSION = 1
+DGD_SAFEGUARDS_VERSION = 2
 
 Clients = tuple["k8s.client.CustomObjectsApi", "k8s.client.CoreV1Api"]
 
@@ -460,6 +463,8 @@ def spawn_deadline_reap(record: dict[str, Any], index: Path | None = None) -> No
             "--log-file",
             str(logs / f"reap-{uid}.debug.log"),
             "reap-dgds",
+            "--log-file",
+            str(logs / f"reap-{uid}.debug.log"),
             "--index",
             str(path),
             "--uid",
@@ -483,6 +488,41 @@ def spawn_deadline_reap(record: dict[str, Any], index: Path | None = None) -> No
             f"FAILED to schedule the deadline reap of DGD '{record.get('name')}' (uid={uid}); only the wake reaper "
             "and the reap before the next create cover it now"
         )
+
+
+def cleanup_command(record: dict[str, Any], index: Path | None = None) -> str:
+    """One copy-pasteable, idempotent command that removes this graph now, by its recorded UID only."""
+    path = (index or index_path()).absolute()
+    script = Path(sys.executable).with_name("cloudai")
+    return shlex.join(
+        [
+            str(script) if script.is_file() else "cloudai",
+            "reap-dgds",
+            "--uid",
+            record["uid"],
+            "--now",
+            "--kube-context",
+            record["kube_context"],
+            "--namespace",
+            record["namespace"],
+            "--index",
+            str(path),
+            "--log-file",
+            str(path.parent / "logs" / f"reap-{record['uid']}.now.log"),
+        ]
+    )
+
+
+def write_cleanup_command(record: dict[str, Any], index: Path | None = None) -> None:
+    """Write <output dir>/CLEANUP.txt (once) with cleanup_command and log the same line; never raises."""
+    try:
+        line = cleanup_command(record, index)
+        path = Path(record["output_path"]) / CLEANUP_FILE_NAME
+        logging.info(f"Cleanup command (also in {path}): {line}")
+        with path.open("x") as f:
+            f.write(line + "\n")
+    except Exception:
+        logging.exception(f"FAILED to write the cleanup command of DGD uid={record.get('uid')}")
 
 
 def mark_done(record: dict[str, Any], note: str, index: Path | None = None) -> dict[str, Any]:
@@ -575,7 +615,7 @@ def reap_record(record: dict[str, Any], clients: Clients) -> str | None:
     except lazy.k8s.client.ApiException as exc:
         if exc.status != 404:
             raise
-        deleted = "absent (404)"
+        deleted = "already absent (404)"
     else:
         live_uid = (live.get("metadata") or {}).get("uid")
         if live_uid != uid:
@@ -608,11 +648,15 @@ def _describe(record: dict[str, Any], reason: str) -> str:
 
 
 def _reap_if_due(
-    rec: dict[str, Any], index: Path | None, now: datetime.datetime, clients_for: Callable[[dict[str, Any]], Clients]
+    rec: dict[str, Any],
+    index: Path | None,
+    now: datetime.datetime,
+    clients_for: Callable[[dict[str, Any]], Clients],
+    force: bool = False,
 ) -> str | None:
-    """Reap one open record if past its deadline; returns a problem message, or None when nothing is left to do."""
+    """Reap one open record if past its deadline (or force); returns a problem message, or None when nothing is left."""
     try:
-        if datetime.datetime.fromisoformat(rec["deadline"]) > now:
+        if not force and datetime.datetime.fromisoformat(rec["deadline"]) > now:
             return None
         note = reap_record(rec, clients_for(rec))
         reason = "removal not verified"
@@ -657,11 +701,16 @@ def reap_uid(
     clients_for: Callable[[dict[str, Any]], Clients] = _clients,
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], datetime.datetime] = utcnow,
+    force: bool = False,
+    kube_context: str | None = None,
+    namespace: str | None = None,
 ) -> list[str]:
     """
     Wait until not_before (wall clock, in short sleeps so a Mac sleep does not delay it), then reap this UID only.
 
-    A record already done is a no-op; other records are never touched. Returns the problems, as reap() does.
+    force reaps before the record's deadline. kube_context and namespace, when given, must equal the record's (they
+    only check; the record's are always used). A record already done is a no-op; other records are never touched.
+    Returns the problems, as reap() does.
     """
     if not_before is not None:
         while (left := (not_before - now()).total_seconds()) > 0:
@@ -672,10 +721,13 @@ def reap_uid(
     rec = records.get(uid)
     if rec is None:
         return [f"No run record with uid {uid} in {index or index_path()}"]
+    for key, given in (("kube_context", kube_context), ("namespace", namespace)):
+        if given is not None and rec.get(key) != given:
+            return [_describe(rec, f"recorded {key} is {rec.get(key)!r}, not {given!r}; not reaping")]
     if rec.get("status") != "open":
-        logging.info(f"DGD '{rec.get('name')}' (uid={uid}): record already done; nothing to reap")
+        logging.info(f"DGD '{rec.get('name')}' (uid={uid}): already absent (record done); nothing to reap")
         return []
-    problem = _reap_if_due(rec, index, now(), clients_for)
+    problem = _reap_if_due(rec, index, now(), clients_for, force)
     return [problem] if problem else []
 
 

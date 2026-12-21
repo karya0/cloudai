@@ -1093,6 +1093,9 @@ class KubernetesSystem(System):
             self._dgd_version(job.api_version),
             job.uid,
             self._owned_pod_selector(job),
+            # Twice the base budget (first check and in-process reap pass alike): in rev2 the first 60 s check
+            # timed out and only the reap pass, 60 s later, verified removal.
+            timeout=2 * DRIVER_CLEANUP_TIMEOUT,
         )
 
     def collect_driver_logs(self, job: KubernetesJob) -> None:

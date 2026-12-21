@@ -255,6 +255,7 @@ class KubernetesRunner(BaseRunner):
                 raise
             # Outside the try: a failed spawn never fails the run (it only logs; the wake reaper still covers it).
             dgd_runs.spawn_deadline_reap(record)
+            dgd_runs.write_cleanup_command(record)
 
         try:
             if deadline is None:
