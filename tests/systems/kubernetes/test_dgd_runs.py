@@ -18,6 +18,7 @@ import datetime
 import json
 import subprocess
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -148,20 +149,81 @@ class TestRunRecord:
         assert rec["deadline"] == "2026-12-21T08:30:00+00:00"
         assert rec["kube_config_path"] == str(k8s_system.effective_kube_config_path)
 
-    def test_save_and_mark_done_append_and_replace(self, tmp_path: Path, isolated_dgd_runs_index: Path) -> None:
+    def test_mark_done_appends_to_the_index_and_never_rewrites_the_output_record(
+        self, tmp_path: Path, isolated_dgd_runs_index: Path
+    ) -> None:
         rec = record(tmp_path / "out", T0)
         dgd_runs.save_record(rec)
+        before = (tmp_path / "out" / "dgd-run.json").read_bytes()
         dgd_runs.mark_done(rec, "absent (404)")
         lines = [json.loads(line) for line in isolated_dgd_runs_index.read_text().splitlines()]
         assert [line["status"] for line in lines] == ["open", "done"]
         assert dgd_runs.latest_records()[UID]["status"] == "done"
-        on_disk = json.loads((tmp_path / "out" / "dgd-run.json").read_text())
-        assert on_disk["status"] == "done" and on_disk["note"] == "absent (404)"
+        assert (tmp_path / "out" / "dgd-run.json").read_bytes() == before
         assert not list((tmp_path / "out").glob("*.tmp"))
+
+    def test_output_record_is_write_once(self, tmp_path: Path, isolated_dgd_runs_index: Path) -> None:
+        dgd_runs.save_record(record(tmp_path / "out", T0))
+        with pytest.raises(FileExistsError):
+            dgd_runs.save_record(record(tmp_path / "out", T0, note="second"))
+        assert not list((tmp_path / "out").glob("*.tmp"))
+
+    def test_append_is_one_complete_line_in_one_write(self, tmp_path: Path) -> None:
+        index = tmp_path / "i.jsonl"
+        with patch("os.write", side_effect=lambda fd, data: len(data)) as write:
+            dgd_runs._append_index(record(tmp_path / "out", T0), index)
+        assert write.call_count == 1
+        data = write.call_args.args[1]
+        assert data.endswith(b"\n") and data.count(b"\n") == 1 and json.loads(data)["uid"] == UID
+
+    def test_short_write_is_an_error(self, tmp_path: Path) -> None:
+        with patch("os.write", return_value=3), pytest.raises(OSError, match="short write"):
+            dgd_runs._append_index(record(tmp_path / "out", T0), tmp_path / "i.jsonl")
+
+
+def spec_with(*components: dict) -> dict:
+    return {"spec": {"components": list(components)}}
+
+
+def comp(replicas: int | None, gpus: str | None, nodes: int | None = None) -> dict:
+    c: dict = {"name": "c", "podTemplate": {"spec": {"containers": [{"name": "main"}]}}}
+    if replicas is not None:
+        c["replicas"] = replicas
+    if gpus is not None:
+        c["podTemplate"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": gpus}}
+    if nodes is not None:
+        c["multinode"] = {"nodeCount": nodes}
+    return c
+
+
+class TestDgdGpuCount:
+    def test_sum_over_components(self) -> None:
+        assert dgd_runs.dgd_gpu_count(spec_with(comp(2, "1"), comp(3, "2"), comp(1, None))) == 8
+        assert dgd_runs.dgd_gpu_count(spec_with(comp(2, "2", nodes=2))) == 8
+
+    def test_unreadable_quantity_refuses(self) -> None:
+        with pytest.raises(dgd_runs.GpuBudgetError, match="GPU quantity"):
+            dgd_runs.dgd_gpu_count(spec_with(comp(1, "a lot")))
+
+    def test_more_than_approved_refuses(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=10.0)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="requests 2 GPUs"):
+            dgd_runs.check_gpu_budget([tmp_path], 60, spec_with(comp(2, "1")))
+
+    def test_hours_use_the_dgd_count(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=8, hard_stop_gpu_hours=1.0)
+        assert dgd_runs.check_gpu_budget([tmp_path], 3600, spec_with(comp(1, "1")))[1] == 1
+        with pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
+            dgd_runs.check_gpu_budget([tmp_path], 3600, spec_with(comp(2, "1")))
+
+    def test_no_gpu_request_refuses(self, tmp_path: Path) -> None:
+        write_approval(tmp_path, gpu_count=1, hard_stop_gpu_hours=1.0)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="no GPUs"):
+            dgd_runs.check_gpu_budget([tmp_path], 60, spec_with(comp(1, None)))
 
 
 class TestReaper:
-    def reap(self, rec: dict, clients: tuple[Mock, Mock], index: Path) -> tuple[int, dict]:
+    def reap(self, rec: dict, clients: tuple[Mock, Mock], index: Path) -> tuple[list[str], dict]:
         dgd_runs.save_record(rec, index)
         seen: list[dict] = []
 
@@ -176,7 +238,7 @@ class TestReaper:
         custom, core = fake_clients([live(), not_found()])
         index = tmp_path / "index.jsonl"
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), index)
-        assert unresolved == 0 and rec["status"] == "done"
+        assert unresolved == [] and rec["status"] == "done"
         assert "deleted by UID precondition" in rec["note"] and "absence verified" in rec["note"]
         kwargs = custom.delete_namespaced_custom_object.call_args.kwargs
         assert kwargs["body"].preconditions.uid == UID
@@ -187,25 +249,25 @@ class TestReaper:
     def test_404_is_absent_and_done(self, tmp_path: Path) -> None:
         custom, core = fake_clients([not_found(), not_found()])
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == 0 and rec["status"] == "done" and rec["note"].startswith("absent (404)")
+        assert unresolved == [] and rec["status"] == "done" and rec["note"].startswith("absent (404)")
         custom.delete_namespaced_custom_object.assert_not_called()
 
     def test_uid_mismatch_is_never_deleted(self, tmp_path: Path) -> None:
         custom, core = fake_clients([live(OTHER_UID)])
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == 0 and rec["status"] == "done" and "UID mismatch" in rec["note"]
+        assert unresolved == [] and rec["status"] == "done" and "UID mismatch" in rec["note"]
         custom.delete_namespaced_custom_object.assert_not_called()
 
     def test_uid_precondition_conflict_is_mismatch(self, tmp_path: Path) -> None:
         custom, core = fake_clients([live()], delete=client.ApiException(status=409))
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == 0 and rec["status"] == "done" and "409" in rec["note"]
+        assert unresolved == [] and rec["status"] == "done" and "409" in rec["note"]
 
     def test_not_yet_due_is_untouched(self, tmp_path: Path) -> None:
         custom, core = fake_clients([])
         future = T0 + datetime.timedelta(hours=2)
         unresolved, rec = self.reap(record(tmp_path / "out", future), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == 0 and rec["status"] == "open"
+        assert unresolved == [] and rec["status"] == "open"
         custom.get_namespaced_custom_object.assert_not_called()
 
     def test_done_record_is_untouched(self, tmp_path: Path) -> None:
@@ -218,20 +280,99 @@ class TestReaper:
         monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.DRIVER_CLEANUP_TIMEOUT", 0.05)
         custom, core = fake_clients([live()] * 200)
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
-        assert unresolved == 1 and rec["status"] == "open"
+        assert len(unresolved) == 1 and rec["status"] == "open"
 
     def test_record_without_context_never_uses_current_context(self, tmp_path: Path) -> None:
         index = tmp_path / "index.jsonl"
         dgd_runs.save_record(record(tmp_path / "out", T0, kube_context=None), index)
         with patch("kubernetes.config.load_kube_config") as load:
-            assert dgd_runs.reap(index, now=T0 + datetime.timedelta(hours=1)) == 1
+            assert len(dgd_runs.reap(index, now=T0 + datetime.timedelta(hours=1))) == 1
         load.assert_not_called()
         assert dgd_runs.latest_records(index)[UID]["status"] == "open"
 
-    def test_cli_reports_unresolved(self, tmp_path: Path) -> None:
+    def test_uid_mismatch_with_surviving_pods_stays_open(self, tmp_path: Path) -> None:
+        custom, core = fake_clients([live(OTHER_UID)], pods=[Mock()])
+        unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
+        assert len(unresolved) == 1 and rec["status"] == "open"
+        assert RUN_ID in core.list_namespaced_pod.call_args.kwargs["label_selector"]
+        custom.delete_namespaced_custom_object.assert_not_called()
+
+    def test_409_with_surviving_pods_stays_open(self, tmp_path: Path) -> None:
+        custom, core = fake_clients([live()], pods=[Mock()], delete=client.ApiException(status=409))
+        unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
+        assert len(unresolved) == 1 and rec["status"] == "open"
+
+    def test_reaper_leaves_the_output_record_alone(self, tmp_path: Path) -> None:
+        custom, core = fake_clients([not_found(), not_found()])
+        out = tmp_path / "out"
+        index = tmp_path / "index.jsonl"
+        rec = record(out, T0)
+        dgd_runs.save_record(rec, index)
+        before = (out / "dgd-run.json").read_bytes()
+        assert dgd_runs.reap(index, now=T0 + datetime.timedelta(hours=1), clients_for=lambda r: (custom, core)) == []
+        assert (out / "dgd-run.json").read_bytes() == before
+        assert dgd_runs.latest_records(index)[UID]["status"] == "done"
+
+    def test_corrupt_index_line_is_reported_not_skipped(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "out", T0 + datetime.timedelta(days=1)), index)
+        with index.open("a") as f:
+            f.write('{"uid": "x", "name"\n')
+        problems = dgd_runs.reap(index, now=T0)
+        assert len(problems) == 1 and f"{index}:2" in problems[0]
+        result = CliRunner().invoke(main, ["reap-dgds", "--index", str(index)])
+        assert result.exit_code == 1
+
+    def test_unreadable_index_is_reported(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        index.mkdir()
+        assert len(dgd_runs.reap(index)) == 1
+
+    def test_cli_exit_codes(self, tmp_path: Path) -> None:
         index = tmp_path / "index.jsonl"
         index.write_text("")
         assert CliRunner().invoke(main, ["reap-dgds", "--index", str(index)]).exit_code == 0
+        dgd_runs.save_record(record(tmp_path / "out", T0, kube_context=None), index)
+        assert CliRunner().invoke(main, ["reap-dgds", "--index", str(index)]).exit_code == 1
+
+
+class TestMarkDone:
+    def test_closes_when_dgd_is_absent(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "out", T0), index)
+        custom, core = fake_clients([not_found()])
+        note = dgd_runs.close_record(UID, index, clients_for=lambda r: (custom, core))
+        assert "absent (404)" in note and dgd_runs.latest_records(index)[UID]["status"] == "done"
+
+    def test_closes_when_name_holds_another_uid(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "out", T0), index)
+        custom, core = fake_clients([live(OTHER_UID)], pods=[Mock()])
+        assert "1 pod(s)" in dgd_runs.close_record(UID, index, clients_for=lambda r: (custom, core))
+
+    def test_refuses_while_the_dgd_exists(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "out", T0), index)
+        custom, core = fake_clients([live()])
+        with pytest.raises(RuntimeError, match="still exists"):
+            dgd_runs.close_record(UID, index, clients_for=lambda r: (custom, core))
+        assert dgd_runs.latest_records(index)[UID]["status"] == "open"
+
+    def test_refuses_on_api_error(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "out", T0), index)
+        custom, core = fake_clients([client.ApiException(status=403)])
+        with pytest.raises(client.ApiException):
+            dgd_runs.close_record(UID, index, clients_for=lambda r: (custom, core))
+        assert dgd_runs.latest_records(index)[UID]["status"] == "open"
+
+    def test_unknown_uid(self, tmp_path: Path) -> None:
+        with pytest.raises(LookupError):
+            dgd_runs.close_record(UID, tmp_path / "index.jsonl")
+
+    def test_cli_option_reports_failure(self, tmp_path: Path) -> None:
+        result = CliRunner().invoke(main, ["reap-dgds", "--index", str(tmp_path / "i.jsonl"), "--mark-done", UID])
+        assert result.exit_code == 1
 
 
 @pytest.fixture
@@ -265,7 +406,7 @@ class TestRunnerIntegration:
         assert not (tmp_path / "sc").exists()
 
     def test_refuses_over_cap(self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path) -> None:
-        write_approval(k8s_system.output_path, gpu_count=4, hard_stop_gpu_hours=1.0)
+        write_approval(k8s_system.output_path, gpu_count=8, hard_stop_gpu_hours=1.0)
         with pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
             self.make_runner(k8s_system, owned_scenario, tmp_path)
 
@@ -281,7 +422,7 @@ class TestRunnerIntegration:
         tmp_path: Path,
         isolated_dgd_runs_index: Path,
     ) -> None:
-        write_approval(k8s_system.output_path, gpu_count=2, hard_stop_gpu_hours=1.0)
+        write_approval(k8s_system.output_path, gpu_count=8, hard_stop_gpu_hours=8.0)
         runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
         tr = owned_scenario.test_runs[0]
         created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
@@ -291,16 +432,144 @@ class TestRunnerIntegration:
             return created
 
         with (
-            patch.object(dgd_runs, "reap") as mock_reap,
+            patch.object(dgd_runs, "reap", return_value=[]) as mock_reap,
             patch.object(KubernetesSystem, "create_owned_dgd", side_effect=fake_create),
         ):
             runner._submit_test(tr)
         mock_reap.assert_called_once()
         rec = json.loads((tr.output_path / "dgd-run.json").read_text())
-        assert (rec["uid"], rec["gpu_count"], rec["status"], rec["namespace"]) == (UID, 2, "open", "test-namespace")
+        assert (rec["uid"], rec["gpu_count"], rec["status"], rec["namespace"]) == (UID, 4, "open", "test-namespace")
         t0 = datetime.datetime.fromisoformat(rec["t0"])
         assert datetime.datetime.fromisoformat(rec["deadline"]) - t0 == datetime.timedelta(minutes=30)
         assert json.loads(isolated_dgd_runs_index.read_text().splitlines()[-1]) == rec
+
+    def submit(self, runner: KubernetesRunner, tr: TestRun, create: Mock) -> None:
+        with patch.object(KubernetesSystem, "create_owned_dgd", create):
+            runner._submit_test(tr)
+
+    def approve(self, k8s_system: KubernetesSystem, gpus: int = 8) -> None:
+        write_approval(k8s_system.output_path, gpu_count=gpus, hard_stop_gpu_hours=8.0)
+
+    def test_unverified_expired_record_refuses_create(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        problem = [f"DGD 'old-graph' (uid={OTHER_UID}): 403"]
+        with (
+            patch.object(dgd_runs, "reap", return_value=problem),
+            pytest.raises(RuntimeError, match=f"old-graph.*{OTHER_UID}"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_reap_runs_before_the_driver_deadline_starts(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        # The driver directory is the first thing the driver path creates, right before its deadline starts.
+        tr = owned_scenario.test_runs[0]
+        tr.test.cmd_args.driver = "dram_guard"
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        seen: list[bool] = []
+
+        def reap() -> list[str]:
+            seen.append((tr.output_path / "driver").exists())
+            return []
+
+        with patch.object(dgd_runs, "reap", side_effect=reap), pytest.raises(RuntimeError, match="reached create"):
+            self.submit(runner, tr, Mock(side_effect=RuntimeError("reached create")))
+        assert seen == [False]
+
+    def test_index_read_error_refuses_create(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path, isolated_dgd_runs_index: Path
+    ) -> None:
+        self.approve(k8s_system)
+        isolated_dgd_runs_index.write_text("{not json\n")
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with pytest.raises(RuntimeError, match="unreadable run record"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_not_yet_due_record_does_not_block(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        self.approve(k8s_system)
+        dgd_runs.save_record(record(tmp_path / "old", dgd_runs.utcnow() + datetime.timedelta(hours=1)))
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock(side_effect=RuntimeError("reached create"))
+        with pytest.raises(RuntimeError, match="reached create"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+
+    def test_unwritable_index_refuses_before_create(
+        self,
+        k8s_system: KubernetesSystem,
+        owned_scenario: TestScenario,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self.approve(k8s_system)
+        blocked = tmp_path / "blocked"
+        blocked.write_text("a file, not a directory")
+        monkeypatch.setenv(dgd_runs.INDEX_ENV, str(blocked / "index.jsonl"))
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with patch.object(dgd_runs, "reap", return_value=[]), pytest.raises(OSError):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_record_failure_after_create_deletes_by_uid_and_raises(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
+
+        def fake_create(spec: dict, on_created: Callable[[dict], None]) -> dict:
+            on_created(created)
+            return created
+
+        with (
+            patch.object(dgd_runs, "reap", return_value=[]),
+            patch.object(dgd_runs, "save_record", side_effect=OSError("disk full")),
+            patch.object(KubernetesSystem, "_delete_dgd_by_uid") as delete,
+            pytest.raises(OSError, match="disk full"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], Mock(side_effect=fake_create))
+        assert delete.call_args.args[:3] == ("my-graph", "v1beta1", UID)
+
+    def test_dse_copy_of_the_test_run_still_gets_a_record(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        copy = deepcopy(owned_scenario.test_runs[0])
+        copy.output_path = tmp_path / "step-2"
+        copy.output_path.mkdir()
+        created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
+
+        def fake_create(spec: dict, on_created: Callable[[dict], None]) -> dict:
+            on_created(created)
+            return created
+
+        with patch.object(dgd_runs, "reap", return_value=[]):
+            self.submit(runner, copy, Mock(side_effect=fake_create))
+        assert json.loads((copy.output_path / "dgd-run.json").read_text())["gpu_count"] == 4
+
+    def test_dgd_requesting_more_than_approved_refuses(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        self.approve(k8s_system, gpus=2)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with (
+            patch.object(dgd_runs, "reap", return_value=[]),
+            pytest.raises(dgd_runs.GpuBudgetError, match="requests 4"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
 
 
 class TestIbCounters:

@@ -55,7 +55,7 @@ def gpu_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     out = tmp_path / "output"
     out.mkdir(exist_ok=True)
     approval = out / "gpu-approval.json"
-    approval.write_text(json.dumps({"gpu_count": 2, "hard_stop_gpu_hours": 2.0}))
+    approval.write_text(json.dumps({"gpu_count": 8, "hard_stop_gpu_hours": 8.0}))
     monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.COPY_RETRY_DELAYS", (0, 0, 0))
     return approval
 

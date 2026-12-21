@@ -344,11 +344,25 @@ def list(type: str, verbose: bool):
     default=None,
     help="Run index (default: $CLOUDAI_DGD_RUNS_INDEX or ~/.cloudai/dgd-runs.jsonl).",
 )
-def reap_dgds(index: Path | None):
+@click.option(
+    "--mark-done",
+    "mark_done",
+    metavar="UID",
+    default=None,
+    help="Close one open record by hand, only after verifying its DGD is absent (404 or another UID).",
+)
+def reap_dgds(index: Path | None, mark_done: str | None):
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
     from cloudai.systems.kubernetes import dgd_runs
 
-    unresolved = dgd_runs.reap(index)
-    if unresolved:
-        logging.error(f"{unresolved} past-deadline DGD record(s) still open; removal not verified")
-    exit(1 if unresolved else 0)
+    if mark_done:
+        try:
+            logging.info(dgd_runs.close_record(mark_done, index))
+        except Exception as exc:
+            logging.error(f"Not closing {mark_done}: {type(exc).__name__}: {exc}")
+            exit(1)
+        exit(0)
+    problems = dgd_runs.reap(index)
+    for problem in problems:
+        logging.error(problem)
+    exit(1 if problems else 0)

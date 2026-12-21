@@ -29,7 +29,7 @@ from cloudai.util import parse_time_limit
 
 from . import dgd_runs
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from .kubernetes_system import DgdCleanupError, KubernetesSystem
+from .kubernetes_system import LOST_CREATE_REQUEST_TIMEOUT, DgdCleanupError, KubernetesSystem
 
 CREATED_DGD_FILE_NAME = "created-dgd.json"
 
@@ -51,13 +51,13 @@ class KubernetesRunner(BaseRunner):
 
     def __init__(self, mode: str, system: System, test_scenario: TestScenario, output_path: Path) -> None:
         # Refused before BaseRunner writes anything: every graph this run would create must fit the GPU-hour cap.
-        self._gpu_counts: dict[TestRun, int] = {}
+        # The GPU count is checked again against the DGD spec at create time (the DSE copies test runs).
         if mode == "run":
             out = Path(system.output_path).absolute()
             for tr in test_scenario.test_runs:
                 if _is_owned_dgd(tr):
                     limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
-                    _, self._gpu_counts[tr] = dgd_runs.check_gpu_budget([out, out.parent], limit)
+                    dgd_runs.check_gpu_budget([out, out.parent], limit)
         super().__init__(mode, system, test_scenario, output_path)
         self._deadlines: dict[TestRun, float] = {}
         tests = self.test_scenario.test_runs
@@ -113,6 +113,27 @@ class KubernetesRunner(BaseRunner):
         if tr.iterations > 1:
             raise RuntimeError("ai_dynamo_k8s supports iterations = 1 only (the DGD delete is asynchronous).")
 
+        # Earlier graphs past their deadline go first, before this run's deadline starts. One that cannot be
+        # verified gone (or an unreadable index) refuses the create; a not-yet-due record does not.
+        try:
+            problems = dgd_runs.reap()
+        except Exception as exc:
+            problems = [f"reap pass failed: {type(exc).__name__}: {exc}"]
+        if problems:
+            raise RuntimeError(
+                "Refusing to create a DynamoGraphDeployment: an earlier run's graph or the run index could not be "
+                "verified:\n  " + "\n  ".join(problems) + "\nFix it, or close a record after checking the graph is "
+                "gone with: cloudai reap-dgds --mark-done <uid>"
+            )
+        # Every create must fit the approval: the DGD's own GPU request, not a cached count.
+        system_out = Path(k8s_system.output_path).absolute()
+        limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
+        _, gpu_count = dgd_runs.check_gpu_budget([system_out, system_out.parent], limit, job_spec)
+        # A graph is never created unless its index entry can be written.
+        dgd_runs.check_index_writable()
+
+        # One T0 for the in-process deadline and the recorded one.
+        t0_mono, t0 = time.monotonic(), dgd_runs.utcnow()
         deadline = None
         start = None
         if _driver_test(tr):
@@ -124,9 +145,9 @@ class KubernetesRunner(BaseRunner):
                 raise FileExistsError(f"Dynamo experiment result already exists: {marker}")
             # Exclusive creation fences a second invocation against the same output directory.
             (tr.output_path / "driver").mkdir()
-            assert tr.time_limit
-            deadline = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
-            start = datetime.datetime.now(datetime.timezone.utc)
+            assert limit
+            deadline = t0_mono + limit
+            start = t0
 
         def make_job(created: dict) -> KubernetesJob:
             meta = created["metadata"]
@@ -141,24 +162,24 @@ class KubernetesRunner(BaseRunner):
                 start=start,
             )
 
-        try:
-            # Graphs of earlier runs past their deadline go first; a reap failure is logged, not a refusal.
-            dgd_runs.reap()
-        except Exception:
-            logging.exception("Reaping earlier DynamoGraphDeployments failed")
-        created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job)
+        created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job, t0, gpu_count)
         if deadline is not None:
             self._deadlines[tr] = deadline
-        elif tr.time_limit:
-            self._deadlines[tr] = time.monotonic() + parse_time_limit(tr.time_limit).total_seconds()
+        elif limit:
+            self._deadlines[tr] = t0_mono + limit
         return make_job(created)
 
     def _create_dgd_and_record_failure(
-        self, tr: TestRun, job_spec: dict, deadline: float | None, make_job: Callable[[dict], KubernetesJob]
+        self,
+        tr: TestRun,
+        job_spec: dict,
+        deadline: float | None,
+        make_job: Callable[[dict], KubernetesJob],
+        t0: datetime.datetime,
+        gpu_count: int,
     ) -> dict:
         k8s_system = cast(KubernetesSystem, self.system)
         accepted_job: KubernetesJob | None = None
-        t0 = dgd_runs.utcnow()
 
         def persist(created: dict) -> None:
             nonlocal accepted_job
@@ -176,13 +197,20 @@ class KubernetesRunner(BaseRunner):
                     api_version=job_spec.get("apiVersion", ""),
                     t0=t0,
                     time_limit_seconds=parse_time_limit(tr.time_limit).total_seconds(),
-                    gpu_count=self._gpu_counts[tr],
+                    gpu_count=gpu_count,
                     output_path=tr.output_path,
                 )
                 dgd_runs.save_record(record)
             except Exception:
-                # The in-process cleanup still holds the UID; only the out-of-process reaper loses this graph.
-                logging.exception(f"Cannot record DynamoGraphDeployment run {created['metadata'].get('name')}")
+                # Fail closed: a graph without a recoverable index entry must not run. Delete it by the UID in hand.
+                name, uid = created["metadata"].get("name"), created["metadata"].get("uid")
+                logging.exception(f"Cannot record DynamoGraphDeployment run {name}; deleting it by UID")
+                try:
+                    version = k8s_system._dgd_version(job_spec.get("apiVersion", ""))
+                    k8s_system._delete_dgd_by_uid(name, version, uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT)
+                except Exception:
+                    logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' (uid={uid}); delete it by hand")
+                raise
 
         try:
             if deadline is None:
