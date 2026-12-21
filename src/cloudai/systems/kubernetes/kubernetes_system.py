@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -45,6 +46,18 @@ DRIVER_CLEANUP_TIMEOUT = 60
 # Post-run cleanup requests get a fixed (connect, read) timeout and a bounded retry on transient API errors.
 CLEANUP_REQUEST_TIMEOUT = (5.0, 30.0)
 CLEANUP_RETRY_DELAYS = (1, 2, 4)
+# aiperf results copy-back: a failed or incomplete kubectl cp is retried after these delays (seconds).
+COPY_RETRY_DELAYS = (5, 15, 45)
+# IB port counters, read in each worker pod around the aiperf run. The path is the sysfs view the pod sees; when the
+# counters are not readable there, ib-counters.json records "unavailable" with each read's error instead.
+IB_SYSFS_ROOT = "/sys/class/infiniband"
+IB_COUNTERS_FILE_NAME = "ib-counters.json"
+IB_COUNTERS_SH = (
+    'for p in "$1"/*/ports/*; do [ -e "$p" ] || { echo "ERR no HCA port under $1"; break; }; '
+    "d=${p%/ports/*}; for c in port_xmit_data port_rcv_data; do "
+    'if v=$(cat "$p/counters/$c" 2>&1); then echo "OK ${d##*/} ${p##*/} $c $v"; '
+    'else echo "ERR ${d##*/} ${p##*/} $c $v; ls: $(ls "$p" 2>&1 | tr "\\n" " ")"; fi; done; done'
+)
 
 T = TypeVar("T")
 
@@ -74,6 +87,110 @@ def _retry_transient(what: str, call: Callable[[], T]) -> T:
             logging.warning(f"{what} failed ({type(exc).__name__}: {exc}); retrying in {delay}s")
             time.sleep(delay)
     return call()
+
+
+def api_clients(
+    kube_config_path: Path, kube_context: str | None
+) -> tuple[k8s.client.CoreV1Api, k8s.client.BatchV1Api, k8s.client.CustomObjectsApi]:
+    """Return Kubernetes API clients pinned to one kubeconfig file and, when given, one context."""
+    configuration = lazy.k8s.client.Configuration()
+    if kube_context:
+        lazy.k8s.config.load_kube_config(
+            config_file=str(kube_config_path), context=kube_context, client_configuration=configuration
+        )
+    else:
+        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
+    api = lazy.k8s.client.ApiClient(configuration)
+    return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
+
+
+def delete_dgd_by_uid(
+    custom_objects_api: k8s.client.CustomObjectsApi,
+    namespace: str,
+    name: str,
+    version: str,
+    uid: str,
+    request_timeout: float | tuple[float, float] | None = None,
+) -> None:
+    """Delete a DGD only if it still has this UID (DeleteOptions.preconditions.uid); a 404 is success, 409 raises."""
+    logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
+    extra: dict[str, Any] = {} if request_timeout is None else {"_request_timeout": request_timeout}
+    try:
+        custom_objects_api.delete_namespaced_custom_object(
+            group="nvidia.com",
+            version=version,
+            namespace=namespace,
+            plural="dynamographdeployments",
+            name=name,
+            body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=uid)),
+            **extra,
+        )
+    except lazy.k8s.client.ApiException as e:
+        if e.status == 404:
+            logging.debug(f"DynamoGraphDeployment '{name}' (uid={uid}) already deleted.")
+        elif e.status == 409:
+            logging.error(f"DynamoGraphDeployment '{name}' now has a different UID than {uid}; not deleting it.")
+            raise
+        else:
+            raise
+
+
+def read_dgd(
+    custom_objects_api: k8s.client.CustomObjectsApi,
+    namespace: str,
+    name: str,
+    version: str,
+    timeout: tuple[float, float],
+) -> dict[str, Any]:
+    return cast(
+        dict,
+        custom_objects_api.get_namespaced_custom_object(
+            group="nvidia.com",
+            version=version,
+            namespace=namespace,
+            plural="dynamographdeployments",
+            name=name,
+            _request_timeout=timeout,
+        ),
+    )
+
+
+def wait_for_dgd_removal(
+    custom_objects_api: k8s.client.CustomObjectsApi,
+    core_v1: k8s.client.CoreV1Api,
+    namespace: str,
+    name: str,
+    version: str,
+    uid: str,
+    pod_selector: str | None,
+    timeout: float | None = None,
+) -> None:
+    """Return once the DGD reads NotFound and no pod matches pod_selector; raise TimeoutError otherwise."""
+    deadline = time.monotonic() + (DRIVER_CLEANUP_TIMEOUT if timeout is None else timeout)
+    while deadline - time.monotonic() > 0:
+        try:
+            meta = _retry_transient(
+                f"Reading DynamoGraphDeployment '{name}'",
+                lambda: read_dgd(custom_objects_api, namespace, name, version, CLEANUP_REQUEST_TIMEOUT),
+            )["metadata"]
+        except lazy.k8s.client.ApiException as exc:
+            if exc.status != 404:
+                raise
+            if deadline - time.monotonic() <= 0:
+                break
+            pods = _retry_transient(
+                f"Listing pods of DynamoGraphDeployment '{name}'",
+                lambda: core_v1.list_namespaced_pod(
+                    namespace=namespace, label_selector=pod_selector, _request_timeout=CLEANUP_REQUEST_TIMEOUT
+                ),
+            )
+            if not pods.items:
+                return
+        else:
+            if meta.get("uid") != uid:
+                raise RuntimeError(f"DynamoGraphDeployment '{name}' now has a different UID")
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    raise TimeoutError(f"Could not verify removal of DynamoGraphDeployment '{name}' and its pods")
 
 
 class KubernetesSystem(System):
@@ -131,18 +248,7 @@ class KubernetesSystem(System):
         kube_config_path = kube_config_path.resolve()
         logging.debug(f"Loading kube config from: {kube_config_path}")
         self._kube_config_file = kube_config_path
-        configuration = lazy.k8s.client.Configuration()
-        if self.kube_context:
-            lazy.k8s.config.load_kube_config(
-                config_file=str(kube_config_path), context=self.kube_context, client_configuration=configuration
-            )
-        else:
-            lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
-
-        api = lazy.k8s.client.ApiClient(configuration)
-        self._core_v1 = lazy.k8s.client.CoreV1Api(api)
-        self._batch_v1 = lazy.k8s.client.BatchV1Api(api)
-        self._custom_objects_api = lazy.k8s.client.CustomObjectsApi(api)
+        self._core_v1, self._batch_v1, self._custom_objects_api = api_clients(kube_config_path, self.kube_context)
 
         logging.debug(f"{self.__class__.__name__} initialized")
 
@@ -639,7 +745,7 @@ class KubernetesSystem(System):
         run_ok = self._exec_aiperf(job, frontend_pod, kubectl_exec_cmd, exec_cmd)
 
         # Best effort, also after a failed run, for forensics; only a clean exit can earn the marker.
-        self._copy_aiperf_results(job, f"{pod_ref}:{results_path}", run_ok)
+        self._copy_aiperf_results(job, frontend_pod, results_path, run_ok)
 
     def _exec_aiperf(
         self, job: KubernetesJob, frontend_pod: str, kubectl_exec_cmd: list[str], exec_cmd: Callable[..., list[str]]
@@ -687,22 +793,47 @@ class KubernetesSystem(System):
             logging.error(f"Error executing aiperf command in pod '{frontend_pod}': {e}")
         return run_ok
 
-    def _copy_aiperf_results(self, job: KubernetesJob, pod_results_path: str, run_ok: bool = True) -> None:
+    def _copy_aiperf_results(
+        self, job: KubernetesJob, frontend_pod: str, results_path: str, run_ok: bool = True
+    ) -> None:
+        """
+        Copy the pod's results dir into output_path, retrying with backoff on a failed or incomplete copy.
+
+        A copy counts only when kubectl cp exits 0 and every file the pod lists is present locally with the same
+        size (a reset stream can leave truncated files behind). Only a verified copy of a clean run earns the marker.
+        """
         from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sTestDefinition
         from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import aiperf_run_problem
 
         tdef = cast(AIDynamoK8sTestDefinition, job.test_run.test)
         aiperf = tdef.cmd_args.aiperf
-        cmd = self.kubectl_cmd("cp", "-c", aiperf.container, pod_results_path, str(job.test_run.output_path))
+        output_path = job.test_run.output_path
+        cmd = self.kubectl_cmd(
+            "cp", "-c", aiperf.container, f"{self.default_namespace}/{frontend_pod}:{results_path}", str(output_path)
+        )
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
-        except Exception as e:
-            logging.error(f"Error copying results with command: {' '.join(cmd)}: {e}")
-            return
-        if result.returncode != 0:
-            logging.error(f"Error copying results with command: {' '.join(cmd)}: {result.stderr}")
-            return
+        delays = (*COPY_RETRY_DELAYS, None)
+        for attempt, delay in enumerate(delays, 1):
+            problem = None
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
+            except Exception as e:
+                problem = f"{e}"
+            else:
+                if result.returncode != 0:
+                    problem = result.stderr
+            if problem is None and run_ok:
+                # A failed run's copy is for inspection only, so only a clean run needs the verified copy.
+                problem = self._copy_mismatch(frontend_pod, aiperf.container, results_path, output_path)
+            if problem is None:
+                break
+            logging.error(
+                f"Error copying results with command: {' '.join(cmd)} (attempt {attempt}/{len(delays)}): {problem}"
+            )
+            if delay is None:
+                logging.error("aiperf results were not copied back verifiably; no success marker")
+                return
+            time.sleep(delay)
 
         if not run_ok:
             logging.error("aiperf run failed; results copied for inspection only, no success marker")
@@ -714,6 +845,84 @@ class KubernetesSystem(System):
 
         (job.test_run.output_path / tdef.success_marker).touch()
         logging.debug(f"Success marker touched at {job.test_run.output_path / tdef.success_marker}")
+
+    def _copy_mismatch(self, frontend_pod: str, container: str, results_path: str, output_path: Path) -> str | None:
+        """Return why the local copy differs from the pod's results dir, or None when every pod file matches."""
+        list_cmd = self.kubectl_cmd(
+            "exec", "-n", self.default_namespace, frontend_pod, "-c", container, "--",
+            "/bin/sh", "-c", 'cd "$1" && find . -type f -exec wc -c {} +', "sh", results_path,
+        )  # fmt: skip
+        try:
+            result = subprocess.run(list_cmd, capture_output=True, text=True, errors="replace", timeout=60)
+        except Exception as e:
+            return f"cannot list {results_path} in pod '{frontend_pod}': {e}"
+        if result.returncode != 0:
+            return f"cannot list {results_path} in pod '{frontend_pod}': {(result.stderr or '')[-500:]}"
+        expected: dict[str, int] = {}
+        for line in result.stdout.splitlines():
+            size, _, name = line.strip().partition(" ")
+            if name.startswith("./") and size.isdigit():  # skips wc's 'total' lines
+                expected[name[2:]] = int(size)
+        if not expected:
+            return f"pod '{frontend_pod}' lists no result files under {results_path}"
+        for name, size in sorted(expected.items()):
+            local = output_path / name
+            st = local.lstat() if os.path.lexists(local) else None
+            if st is None or not stat.S_ISREG(st.st_mode) or st.st_size != size:
+                return f"{local} is missing or incomplete ({st.st_size if st else 'absent'} of {size} bytes)"
+        return None
+
+    def _sample_ib_counters(self, job: KubernetesJob) -> dict[str, Any]:
+        """
+        Read port_xmit_data / port_rcv_data of every HCA port visible in each worker pod's main container.
+
+        Never raises: a pod whose counters cannot be read records why (stderr and the port's directory listing).
+        """
+        samples: dict[str, Any] = {}
+        selector = self._owned_pod_selector(job)
+        for role in ("prefill", "decode"):
+            try:
+                pod = self._get_dynamo_pod_by_role(role, selector=selector)
+                cmd = self.kubectl_cmd(
+                    "exec", "-n", self.default_namespace, pod, "-c", "main", "--", "/bin/sh", "-c", IB_COUNTERS_SH,
+                    "sh", IB_SYSFS_ROOT,
+                )  # fmt: skip
+                result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60)
+                counters: dict[str, int] = {}
+                errors: list[str] = []
+                for line in result.stdout.splitlines():
+                    parts = line.split(" ", 4)
+                    if parts[0] == "OK" and len(parts) == 5 and parts[4].strip().isdigit():
+                        counters[" ".join(parts[1:4])] = int(parts[4])
+                    elif line.strip():
+                        errors.append(line[:300])
+                samples[role] = {"pod": pod, "rc": result.returncode, "counters": counters, "errors": errors[:40]}
+                if result.stderr:
+                    samples[role]["stderr"] = result.stderr[-500:]
+            except Exception as e:
+                samples[role] = {"error": f"{type(e).__name__}: {e}"}
+        return samples
+
+    def _record_ib_counters(self, job: KubernetesJob, before: dict[str, Any], after: dict[str, Any]) -> None:
+        """Write ib-counters.json: per-port deltas, or "unavailable" with the reason. Never fails the run."""
+        try:
+            deltas: dict[str, dict[str, int]] = {}
+            for role, b in before.items():
+                a = after.get(role) or {}
+                if b.get("pod") is None or b.get("pod") != a.get("pod"):
+                    continue
+                common = set(b.get("counters", {})) & set(a.get("counters", {}))
+                if common:
+                    deltas[role] = {k: a["counters"][k] - b["counters"][k] for k in sorted(common)}
+            record: dict[str, Any] = {"source": IB_SYSFS_ROOT, "before": before, "after": after}
+            if deltas:
+                record["ib_counters"] = deltas
+            else:
+                record["ib_counters"] = "unavailable"
+                record["reason"] = "no counter was readable both before and after aiperf in the same worker pod"
+            (job.test_run.output_path / IB_COUNTERS_FILE_NAME).write_text(json.dumps(record, indent=2) + "\n")
+        except Exception:
+            logging.exception("Cannot record IB counters")
 
     def _check_deployment_conditions(self, conditions: list) -> bool:
         logging.debug(f"Checking deployment conditions: {conditions}")
@@ -761,7 +970,9 @@ class KubernetesSystem(System):
 
         if ready:
             if owned:
+                ib_before = self._sample_ib_counters(job)
                 self._run_aiperf(job)
+                self._record_ib_counters(job, ib_before, self._sample_ib_counters(job))
             else:
                 self._run_genai_perf(job)
             self._genai_perf_completed = True
@@ -837,18 +1048,26 @@ class KubernetesSystem(System):
             ) from exc
         job.cleanup_verified = True
         self._genai_perf_completed = False
+        self._mark_run_record_done(job)
+
+    @staticmethod
+    def _mark_run_record_done(job: KubernetesJob) -> None:
+        """Close this run's record (dgd-run.json) once CloudAI itself verified removal; the reaper skips it then."""
+        from .dgd_runs import RUN_RECORD_FILE_NAME, mark_done
+
+        path = job.test_run.output_path / RUN_RECORD_FILE_NAME
+        try:
+            if not path.is_file():
+                return
+            record = json.loads(path.read_text())
+            if record.get("uid") == job.uid and record.get("status") == "open":
+                mark_done(record, "absence verified by CloudAI cleanup")
+        except Exception:
+            logging.exception(f"Cannot mark the run record {path} done")
 
     def _read_owned_dgd(self, job: KubernetesJob, timeout: tuple[float, float]) -> dict[str, Any]:
-        return cast(
-            dict,
-            self.custom_objects_api.get_namespaced_custom_object(
-                group="nvidia.com",
-                version=self._dgd_version(job.api_version),
-                namespace=self.default_namespace,
-                plural="dynamographdeployments",
-                name=job.name,
-                _request_timeout=timeout,
-            ),
+        return read_dgd(
+            self.custom_objects_api, self.default_namespace, job.name, self._dgd_version(job.api_version), timeout
         )
 
     def check_owned_dgd_identity(
@@ -865,33 +1084,16 @@ class KubernetesSystem(System):
             raise RuntimeError(f"DynamoGraphDeployment '{job.name}' no longer matches the created graph")
 
     def _wait_for_driver_cleanup(self, job: KubernetesJob) -> None:
-        deadline = time.monotonic() + DRIVER_CLEANUP_TIMEOUT
-        while deadline - time.monotonic() > 0:
-            try:
-                meta = _retry_transient(
-                    f"Reading DynamoGraphDeployment '{job.name}'",
-                    lambda: self._read_owned_dgd(job, timeout=CLEANUP_REQUEST_TIMEOUT),
-                )["metadata"]
-            except lazy.k8s.client.ApiException as exc:
-                if exc.status != 404:
-                    raise
-                if deadline - time.monotonic() <= 0:
-                    break
-                pods = _retry_transient(
-                    f"Listing pods of DynamoGraphDeployment '{job.name}'",
-                    lambda: self.core_v1.list_namespaced_pod(
-                        namespace=self.default_namespace,
-                        label_selector=self._owned_pod_selector(job),
-                        _request_timeout=CLEANUP_REQUEST_TIMEOUT,
-                    ),
-                )
-                if not pods.items:
-                    return
-            else:
-                if meta.get("uid") != job.uid:
-                    raise RuntimeError(f"DynamoGraphDeployment '{job.name}' now has a different UID")
-            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-        raise TimeoutError(f"Could not verify removal of DynamoGraphDeployment '{job.name}' and its pods")
+        assert job.uid is not None
+        wait_for_dgd_removal(
+            self.custom_objects_api,
+            self.core_v1,
+            self.default_namespace,
+            job.name,
+            self._dgd_version(job.api_version),
+            job.uid,
+            self._owned_pod_selector(job),
+        )
 
     def collect_driver_logs(self, job: KubernetesJob) -> None:
         """Best effort snapshot of owned graph pod logs with a separate, bounded budget."""
@@ -947,26 +1149,7 @@ class KubernetesSystem(System):
     def _delete_dgd_by_uid(
         self, name: str, version: str, uid: str, request_timeout: float | tuple[float, float] | None = None
     ) -> None:
-        logging.debug(f"Deleting DynamoGraphDeployment '{name}' with uid={uid}")
-        extra: dict[str, Any] = {} if request_timeout is None else {"_request_timeout": request_timeout}
-        try:
-            self.custom_objects_api.delete_namespaced_custom_object(
-                group="nvidia.com",
-                version=version,
-                namespace=self.default_namespace,
-                plural="dynamographdeployments",
-                name=name,
-                body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=uid)),
-                **extra,
-            )
-        except lazy.k8s.client.ApiException as e:
-            if e.status == 404:
-                logging.debug(f"DynamoGraphDeployment '{name}' (uid={uid}) already deleted.")
-            elif e.status == 409:
-                logging.error(f"DynamoGraphDeployment '{name}' now has a different UID than {uid}; not deleting it.")
-                raise
-            else:
-                raise
+        delete_dgd_by_uid(self.custom_objects_api, self.default_namespace, name, version, uid, request_timeout)
 
     def delete_job(self, job_name: str, job_kind: str) -> None:
         if "mpijob" in job_kind.lower():

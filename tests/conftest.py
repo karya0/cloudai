@@ -34,6 +34,14 @@ from cloudai.systems.standalone import StandaloneSystem
 from cloudai.workloads.nccl_test.nccl import NCCLCmdArgs, NCCLTestDefinition
 
 
+@pytest.fixture(autouse=True)
+def isolated_dgd_runs_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Never read or write the per-user DGD run index (~/.cloudai/dgd-runs.jsonl) from tests."""
+    index = tmp_path / "dgd-runs.jsonl"
+    monkeypatch.setenv("CLOUDAI_DGD_RUNS_INDEX", str(index))
+    return index
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup():
     yield

@@ -49,8 +49,20 @@ RUN_ID = "0123456789abcdef0123456789abcdef"
 SELECTOR = f"{DGD_NAME_LABEL}=my-graph,{RUN_ID_LABEL}={RUN_ID}"
 
 
+@pytest.fixture(autouse=True)
+def gpu_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An approval that fits every owned run here (k8s_system.output_path is tmp_path / 'output')."""
+    out = tmp_path / "output"
+    out.mkdir(exist_ok=True)
+    approval = out / "gpu-approval.json"
+    approval.write_text(json.dumps({"gpu_count": 2, "hard_stop_gpu_hours": 2.0}))
+    monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.COPY_RETRY_DELAYS", (0, 0, 0))
+    return approval
+
+
 @pytest.fixture
 def owned_tr(base_tr: TestRun) -> TestRun:
+    base_tr.time_limit = "30m"
     base_tr.test = AIDynamoK8sTestDefinition(
         name="dgd",
         description="d",
@@ -127,8 +139,14 @@ def fake_kubectl(
     run_err: str = "",
     cp_rc: int = 0,
     run_exc: Exception | None = None,
+    manifest: str | None = None,
 ) -> Callable[..., Mock]:
-    """subprocess.run stand-in: the copy-back of the results dir writes `export` as the aiperf JSON."""
+    """
+    subprocess.run stand-in: the copy-back of the results dir writes `export` as the aiperf JSON.
+
+    The in-pod listing (find | wc -c) reports the copied files' sizes unless `manifest` overrides it.
+    """
+    report = "Metric,avg\nRequest Count,50\n"
 
     def run(cmd: list[str], **kwargs: Any) -> Mock:
         if cmd[1] == "cp" and cmd[-1] == str(job.test_run.output_path):
@@ -136,8 +154,16 @@ def fake_kubectl(
                 artifacts = job.test_run.output_path / "aiperf_artifacts"
                 artifacts.mkdir(exist_ok=True)
                 (artifacts / "profile_export_aiperf.json").write_text(json.dumps(export))
-                (job.test_run.output_path / "aiperf_report.csv").write_text("Metric,avg\nRequest Count,50\n")
+                (job.test_run.output_path / "aiperf_report.csv").write_text(report)
             return Mock(stdout="", stderr="cp failed" if cp_rc else "", returncode=cp_rc)
+        if "exec" in cmd and any("wc -c" in part for part in cmd):
+            listing = manifest
+            if listing is None:
+                size = len(json.dumps(export or {}))
+                listing = f"{size:>6} ./aiperf_artifacts/profile_export_aiperf.json\n"
+                listing += f"{len(report):>6} ./aiperf_report.csv\n"
+                listing += f"{size + len(report):>6} total\n"
+            return Mock(stdout=listing, stderr="", returncode=0)
         if "/bin/bash" in cmd and run_exc is not None:
             raise run_exc
         if "/bin/bash" in cmd:
@@ -517,7 +543,8 @@ class TestGraphScopedPods:
         ):
             k8s_system._run_aiperf(owned_job)
         mock_role.assert_called_once_with(role="frontend", selector=SELECTOR)
-        mkdir, cp_in, run, cp_out = (c.args[0] for c in mock_run.call_args_list)
+        # The empty in-pod listing never verifies the copy, so cp_out is retried after these four calls.
+        mkdir, cp_in, run, cp_out = (c.args[0] for c in mock_run.call_args_list[:4])
         assert mkdir == [
             "kubectl",
             "exec",
@@ -719,7 +746,7 @@ class TestGraphScopedPods:
             patch("subprocess.run", side_effect=FileNotFoundError("kubectl")),
             caplog.at_level("ERROR"),
         ):
-            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+            k8s_system._copy_aiperf_results(owned_job, "fe", "/tmp/cloudai/aiperf")
         assert "Error copying results" in caplog.text
         assert not os.path.lexists(marker_of(owned_job))
 
@@ -727,7 +754,7 @@ class TestGraphScopedPods:
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
     ) -> None:
         with patch("subprocess.run", side_effect=TimeoutExpired("copy results", 120)) as mock_run:
-            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+            k8s_system._copy_aiperf_results(owned_job, "fe", "/tmp/cloudai/aiperf")
         assert mock_run.call_args.kwargs["timeout"] == 120
         assert not os.path.lexists(marker_of(owned_job))
 
@@ -736,7 +763,7 @@ class TestGraphScopedPods:
     ) -> None:
         err = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
         with patch("subprocess.run", side_effect=err), caplog.at_level("ERROR"):
-            k8s_system._copy_aiperf_results(owned_job, "/tmp/cloudai/aiperf")
+            k8s_system._copy_aiperf_results(owned_job, "fe", "/tmp/cloudai/aiperf")
         assert "Error copying results" in caplog.text
         assert not os.path.lexists(marker_of(owned_job))
 
@@ -750,6 +777,41 @@ class TestGraphScopedPods:
         ):
             k8s_system._run_aiperf(owned_job)
         assert "Error copying results" in caplog.text
+        assert not os.path.lexists(marker_of(owned_job))
+
+    def test_aiperf_copy_back_retries_until_verified(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        inner = fake_kubectl(owned_job, export=GOOD_EXPORT)
+        cp_calls: list[int] = []
+
+        def run(cmd: list[str], **kwargs: Any) -> Mock:
+            if cmd[1] == "cp" and cmd[-1] == str(owned_job.test_run.output_path):
+                cp_calls.append(1)
+                if len(cp_calls) == 1:
+                    return Mock(stdout="", stderr="connection reset by peer", returncode=1)
+            return inner(cmd, **kwargs)
+
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=run),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert len(cp_calls) == 2 and "connection reset by peer" in caplog.text
+        assert os.path.lexists(marker_of(owned_job))
+
+    @pytest.mark.parametrize("manifest", ["", "     0 total\n", "999999 ./aiperf_report.csv\n"])
+    def test_aiperf_unverified_copy_has_no_marker(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture, manifest: str
+    ) -> None:
+        with (
+            patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="fe"),
+            patch("subprocess.run", side_effect=fake_kubectl(owned_job, export=GOOD_EXPORT, manifest=manifest)),
+            caplog.at_level("ERROR"),
+        ):
+            k8s_system._run_aiperf(owned_job)
+        assert "not copied back verifiably" in caplog.text
         assert not os.path.lexists(marker_of(owned_job))
 
     def test_aiperf_nonzero_exit_is_logged_and_copies_back_but_no_marker(

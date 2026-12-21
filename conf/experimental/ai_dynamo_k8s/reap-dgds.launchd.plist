@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Not installed by CloudAI. To use: replace CLOUDAI_BIN with the absolute path of the cloudai executable, copy to
+  ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist and run
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.nvidia.cloudai.reap-dgds.plist`.
+  StartCalendarInterval (unlike StartInterval) fires once on wake for intervals missed during sleep, so the reaper
+  runs at login, every 5 minutes, and right after the Mac resumes. It only reads the local index unless a record is
+  open and past its deadline.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.nvidia.cloudai.reap-dgds</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>CLOUDAI_BIN</string>
+    <string>--log-file</string>
+    <string>/tmp/cloudai-reap-dgds.debug.log</string>
+    <string>reap-dgds</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- The kubeconfig's exec credential plugin (e.g. tsh) must be on PATH. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Minute</key><integer>5</integer></dict>
+    <dict><key>Minute</key><integer>10</integer></dict>
+    <dict><key>Minute</key><integer>15</integer></dict>
+    <dict><key>Minute</key><integer>20</integer></dict>
+    <dict><key>Minute</key><integer>25</integer></dict>
+    <dict><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Minute</key><integer>35</integer></dict>
+    <dict><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Minute</key><integer>45</integer></dict>
+    <dict><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Minute</key><integer>55</integer></dict>
+  </array>
+  <key>StandardErrorPath</key>
+  <string>/tmp/cloudai-reap-dgds.err</string>
+</dict>
+</plist>

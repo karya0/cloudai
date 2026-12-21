@@ -335,3 +335,20 @@ def verify_configs(configs_dir: Path, tests_dir: Path):
 def list(type: str, verbose: bool):
     """List available in Registry items."""
     cloudai.handlers.handle_list_registered_items(type, verbose)
+
+
+@main.command()
+@click.option(
+    "--index",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Run index (default: $CLOUDAI_DGD_RUNS_INDEX or ~/.cloudai/dgd-runs.jsonl).",
+)
+def reap_dgds(index: Path | None):
+    """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
+    from cloudai.systems.kubernetes import dgd_runs
+
+    unresolved = dgd_runs.reap(index)
+    if unresolved:
+        logging.error(f"{unresolved} past-deadline DGD record(s) still open; removal not verified")
+    exit(1 if unresolved else 0)

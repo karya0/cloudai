@@ -19,13 +19,15 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import cast
 
-from cloudai.core import BaseJob, BaseRunner, JobStatusResult, TestRun
+from cloudai.core import BaseJob, BaseRunner, JobStatusResult, System, TestRun, TestScenario
 from cloudai.models.output import Run, Status
 from cloudai.output import elapsed_seconds
 from cloudai.util import parse_time_limit
 
+from . import dgd_runs
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
 from .kubernetes_system import DgdCleanupError, KubernetesSystem
 
@@ -47,8 +49,16 @@ def _driver_test(tr: TestRun) -> bool:
 class KubernetesRunner(BaseRunner):
     """Implementation of the Runner for a system using Kubernetes."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, mode: str, system: System, test_scenario: TestScenario, output_path: Path) -> None:
+        # Refused before BaseRunner writes anything: every graph this run would create must fit the GPU-hour cap.
+        self._gpu_counts: dict[TestRun, int] = {}
+        if mode == "run":
+            out = Path(system.output_path).absolute()
+            for tr in test_scenario.test_runs:
+                if _is_owned_dgd(tr):
+                    limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
+                    _, self._gpu_counts[tr] = dgd_runs.check_gpu_budget([out, out.parent], limit)
+        super().__init__(mode, system, test_scenario, output_path)
         self._deadlines: dict[TestRun, float] = {}
         tests = self.test_scenario.test_runs
         if len(tests) > 1 and any(_driver_test(tr) for tr in tests):
@@ -131,6 +141,11 @@ class KubernetesRunner(BaseRunner):
                 start=start,
             )
 
+        try:
+            # Graphs of earlier runs past their deadline go first; a reap failure is logged, not a refusal.
+            dgd_runs.reap()
+        except Exception:
+            logging.exception("Reaping earlier DynamoGraphDeployments failed")
         created = self._create_dgd_and_record_failure(tr, job_spec, deadline, make_job)
         if deadline is not None:
             self._deadlines[tr] = deadline
@@ -143,6 +158,7 @@ class KubernetesRunner(BaseRunner):
     ) -> dict:
         k8s_system = cast(KubernetesSystem, self.system)
         accepted_job: KubernetesJob | None = None
+        t0 = dgd_runs.utcnow()
 
         def persist(created: dict) -> None:
             nonlocal accepted_job
@@ -152,6 +168,21 @@ class KubernetesRunner(BaseRunner):
             tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(created, indent=2, default=str))
             tmp.replace(path)
+            try:
+                assert tr.time_limit  # checked with the GPU-hour cap when the runner was created
+                record = dgd_runs.new_record(
+                    created=created,
+                    system=k8s_system,
+                    api_version=job_spec.get("apiVersion", ""),
+                    t0=t0,
+                    time_limit_seconds=parse_time_limit(tr.time_limit).total_seconds(),
+                    gpu_count=self._gpu_counts[tr],
+                    output_path=tr.output_path,
+                )
+                dgd_runs.save_record(record)
+            except Exception:
+                # The in-process cleanup still holds the UID; only the out-of-process reaper loses this graph.
+                logging.exception(f"Cannot record DynamoGraphDeployment run {created['metadata'].get('name')}")
 
         try:
             if deadline is None:

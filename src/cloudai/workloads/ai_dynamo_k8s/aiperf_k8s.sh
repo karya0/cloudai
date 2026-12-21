@@ -86,8 +86,11 @@ process_args() {
 
 process_results() {
   local artifact_dir="$result_dir/aiperf_artifacts"
-  local csv_path
-  csv_path=$(find "$artifact_dir" -name "*aiperf*.csv" -print -quit 2>/dev/null || true)
+  local csv_path="" candidate
+  # The profiling export: top level first, then phases/profiling. Never the warmup phase's export.
+  for candidate in "$artifact_dir/profile_export_aiperf.csv" "$artifact_dir/phases/profiling/profile_export_aiperf.csv"; do
+    if [[ -f "$candidate" ]]; then csv_path="$candidate"; break; fi
+  done
   if [[ -n "$csv_path" ]]; then
     cp "$csv_path" "$result_dir/$report_name"
     log "aiperf report saved to $result_dir/$report_name"
