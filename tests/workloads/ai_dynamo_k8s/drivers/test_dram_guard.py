@@ -14,8 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +29,8 @@ import pytest
 
 from cloudai.systems.kubernetes import dgd_runs
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
-from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
+from cloudai.workloads.ai_dynamo_k8s.drivers import base, dram_guard
+from cloudai.workloads.ai_dynamo_k8s.drivers import pods as pods_module
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
 from cloudai.workloads.ai_dynamo_k8s.drivers.pods import COMPONENT_LABEL, GRAPH_LABEL
 
@@ -177,6 +181,10 @@ def test_failed_seed_writes_no_result(monkeypatch, tmp_path):
 
     _assert_nothing_deleted(ctx)
     assert not (tmp_path / "dram-guard-result.json").exists()
+    claims = json.loads((tmp_path / "four-claims.json").read_text())
+    assert [c["claim"] for c in claims] == list(dram_guard._CLAIMS)
+    assert {c["status"] for c in claims} == {"MISSING"}
+    assert all("no seed acknowledgement" in c["detail"] for c in claims)
 
 
 def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path):
@@ -480,8 +488,11 @@ def _bump(prom, deltas):
     return "\n".join(lines) + "\n"
 
 
-def _replay(monkeypatch, tmp_path, router=None):
-    """Drive run() end to end against the trimmed, anonymized r24 consumer-read responses."""
+def _replay(monkeypatch, tmp_path, router=None, worker_edit=None, local_deliver_bump=0):
+    """Drive run() with _exec, _same, _log, _producer and _hashes mocked, over trimmed r24 consumer-read responses.
+
+    This is a mocked replay of the scoring path, not an end-to-end run: no kubectl, Pod or in-pod script executes.
+    """
     frontend = {
         "name": "graph-frontend-0",
         "uid": "frontend-uid",
@@ -498,13 +509,17 @@ def _replay(monkeypatch, tmp_path, router=None):
     monkeypatch.setattr(dram_guard, "_same", lambda _ctx, component, _stamp: pods[component])
     scope = {"worker_uid": "worker-uid", "kv_state_endpoint": f"{_RUNTIME_NS}/backend/generate", "rank": 0}
     logs = {
-        "main@worker": (_REPLAY / "worker.txt").read_text(),
+        "main@worker": worker_edit((_REPLAY / "worker.txt").read_text())
+        if worker_edit
+        else (_REPLAY / "worker.txt").read_text(),
         "main@Frontend": router if router is not None else (_REPLAY / "router.txt").read_text(),
         "kvcr-service@Frontend": (_REPLAY / "guard.txt").read_text(),
         "guard-kv-producer@Frontend": "KVCR Guard producer scope: " + json.dumps(scope) + "\n",
     }
     monkeypatch.setattr(dram_guard, "_log", lambda _ctx, _s, component, container: logs[f"{container}@{component}"])
-    warm_after = (_REPLAY / "metrics-after.prom").read_text()
+    warm_after = _bump(
+        (_REPLAY / "metrics-after.prom").read_text(), {"kvcr_duration_seconds_count": local_deliver_bump}
+    )
     prompt = 4 * 64 + 1
     feed = json.dumps(
         {
@@ -544,7 +559,7 @@ def _replay(monkeypatch, tmp_path, router=None):
     return calls, {c["claim"]: c for c in claims}
 
 
-def test_replay_clear_invalidate_read_scores_four_claims(monkeypatch, tmp_path):
+def test_mocked_replay_scores_four_claims(monkeypatch, tmp_path):
     calls, claims = _replay(monkeypatch, tmp_path)
 
     assert {name: c["status"] for name, c in claims.items()} == {
@@ -566,7 +581,8 @@ def test_replay_clear_invalidate_read_scores_four_claims(monkeypatch, tmp_path):
         "external_prefix_cache_queries": 257,
         "external_prefix_cache_hits": 256,
     }
-    assert reused["vllm_load_line"].startswith("absent")
+    assert (reused["vllm_load_line"], reused["local_deliver_delta"]) == ("present", 0)
+    assert claims["Guard served"]["warm_route_overlap_blocks"] == "0"
     for claim in claims.values():
         assert all((tmp_path / path).is_file() for path in claim["evidence"])
     producer = json.loads((tmp_path / "guard-kv-producer.json").read_text())
@@ -585,14 +601,9 @@ def test_replay_clear_invalidate_read_scores_four_claims(monkeypatch, tmp_path):
     # Retries only on idempotent reads, waits and polls.
     retried = [c for c in calls if c.retries]
     assert {c.script for c in retried} == {dram_guard._READ, dram_guard._METRICS, dram_guard._WAIT_SEED}
-    # Deadline budget: worst-case wait added by retries stays inside the twin's time_limit of 4200 s (01:10:00).
-    added = sum(c.retries for c in retried) * dram_guard._EXEC_SECONDS
-    assert (len(retried), added) == (8, 1920.0)
-    # All execs timing out on every attempt, plus the 180 s warmup skipped here: 14 x 120 + 180 + 1920 = 3780 s.
-    assert len(calls) * dram_guard._EXEC_SECONDS + 180 + added == 3780 < 4200
 
 
-def test_replay_without_a_guard_hint_records_missing(monkeypatch, tmp_path):
+def test_mocked_replay_without_a_guard_hint_records_missing(monkeypatch, tmp_path):
     lines = (_REPLAY / "router.txt").read_text().splitlines()
     router = "\n".join(line for line in lines if "Guard cache owner selected" not in line)
 
@@ -603,6 +614,233 @@ def test_replay_without_a_guard_hint_records_missing(monkeypatch, tmp_path):
     )
     assert "Guard owner selection for the warm read" in claims["Guard served"]["detail"]
     assert claims["consumer reused"]["detail"] == "requires Guard served"
+
+
+def _drop(marker):
+    return lambda text: "\n".join(line for line in text.splitlines() if marker not in line)
+
+
+_FOREIGN = ":".join(f"{n:072x}" for n in range(1, 5))
+
+
+@pytest.mark.parametrize(
+    ("edit", "bump", "failed", "reason"),
+    [
+        (None, 0, None, None),
+        (_drop("KVCR load completed"), 0, "consumer reused", "vLLM KVCR load line for the warm request, found 0"),
+        # The negative case: a local KVCR-tier hit during the warm read.
+        (None, 1, "consumer reused", "1 KVCR local_deliver observations"),
+        (
+            # Same delivered op and count, but the load names four other keys.
+            lambda t: "\n".join(
+                line.split("block_keys=")[0] + "block_keys=" + _FOREIGN if "KVCR load completed" in line else line
+                for line in t.splitlines()
+            ),
+            0,
+            "consumer reused",
+            "other keys",
+        ),
+        (
+            # Same-count substitution: the Worker delivered four unrelated distinct keys.
+            lambda t: "\n".join(
+                line.split("block_keys=")[0] + "block_keys=" + _FOREIGN if "remote_deliver_keys" in line else line
+                for line in t.splitlines()
+            ),
+            0,
+            "Guard served",
+            "not the seeded native hashes",
+        ),
+    ],
+)
+def test_consumer_reused_and_guard_served_need_their_joins(monkeypatch, tmp_path, edit, bump, failed, reason):
+    _, claims = _replay(monkeypatch, tmp_path, worker_edit=edit, local_deliver_bump=bump)
+
+    status = {name: c["status"] for name, c in claims.items()}
+    if failed is None:
+        assert status["Guard served"] == status["consumer reused"] == "PROVEN"
+        return
+    assert status["Guard served"] == ("MISSING" if failed == "Guard served" else "PROVEN")
+    assert status["consumer reused"] == "MISSING"
+    assert reason in claims[failed]["detail"]
+
+
+class _Clock:
+    """A fake monotonic clock; sleeping and slow Kubernetes reads advance it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _fake_clock(monkeypatch):
+    clock = _Clock()
+    for module in (dram_guard, base, pods_module):
+        monkeypatch.setattr(module, "time", clock)
+    return clock
+
+
+def _timed_ctx(tmp_path, clock, core_v1, deadline):
+    ctx = replace(_replay_ctx(tmp_path, core_v1), deadline=deadline)
+    ctx.custom_objects_api.get_namespaced_custom_object.return_value = {
+        "metadata": {"uid": "graph-uid", "name": "graph", "namespace": "bench", "labels": {RUN_ID_LABEL: "replay"}}
+    }
+    return ctx
+
+
+def test_every_kubernetes_read_is_bounded_by_the_time_limit(monkeypatch, tmp_path):
+    """The real bound on driver time is the time_limit deadline, not a sum of exec budgets."""
+    clock = _fake_clock(monkeypatch)
+    seen = []
+
+    def api(result):
+        def call(*_args, _request_timeout, **_kwargs):
+            seen.append((sum(_request_timeout), 100.0 - clock.now))
+            clock.now += sum(_request_timeout)  # worst case: the read takes its whole timeout
+            return result
+
+        return Mock(side_effect=call)
+
+    core_v1 = Mock()
+    core_v1.list_namespaced_pod = api(SimpleNamespace(items=[]))
+    core_v1.read_namespaced_pod_log = api("log")
+    ctx = _timed_ctx(tmp_path, clock, core_v1, deadline=100.0)
+    stamp = {"name": "graph-worker-0", "uid": "worker-uid", "containers": {}}
+
+    # A log read and a readiness wait that never succeeds each take min(per-call timeout, remaining).
+    monkeypatch.setattr(dram_guard, "_same", Mock())
+    assert dram_guard._log(ctx, stamp, "worker", "main") == "log"
+    assert seen[0][0] == 100.0  # the remaining budget, not the 120 s default
+    clock.now = 90.0
+    with pytest.raises(TimeoutError):
+        dram_guard.wait_for_pod(ctx, "worker")
+    assert len(seen) > 1 and all(used <= remaining for used, remaining in seen)
+    # Past the deadline no API call is made at all.
+    calls = len(seen)
+    with pytest.raises(TimeoutError):
+        dram_guard._log(ctx, stamp, "worker", "main")
+    assert len(seen) == calls
+
+
+def test_exec_is_bounded_by_the_remaining_time_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(dram_guard, "_same", Mock())
+    seen = []
+
+    def run(command, stdout, stderr, timeout, check):
+        seen.append(timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+    ctx = replace(_replay_ctx(tmp_path), deadline=time.monotonic() + 30)
+    dram_guard._exec(ctx, {"name": "p", "uid": "u"}, "worker", "main", "pass", {}, "short.txt")
+    assert 0 < seen[0] <= 30  # not the 120 s per-call default
+    ctx = replace(ctx, deadline=time.monotonic() + 1)
+    with pytest.raises(TimeoutError):
+        dram_guard._exec(ctx, {"name": "p", "uid": "u"}, "worker", "main", "pass", {}, "none.txt")
+    assert len(seen) == 1
+
+
+def _poll_fixture(monkeypatch, tmp_path, log_text):
+    """Drive _clear_and_invalidate to its poll with a Worker log read that always takes its whole timeout."""
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(dram_guard, "_INVALIDATE_POLL_SECONDS", 30.0)
+    monkeypatch.setattr(dram_guard, "_same", Mock(return_value=_worker_pod()))
+    reads = []
+
+    def read(name, namespace, container, _request_timeout):
+        reads.append((clock.now, sum(_request_timeout)))
+        clock.now += sum(_request_timeout)
+        return log_text
+
+    core_v1 = Mock()
+    core_v1.read_namespaced_pod_log.side_effect = read
+    ctx = _timed_ctx(tmp_path, clock, core_v1, deadline=600.0)
+    outputs = [(0, _CLEAR_OK), (0, '{"mode": "invalidate", "target": 2125561218019640, "reply_count": 1}\n')]
+    run, _ = _kubectl(outputs)
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+    monkeypatch.setattr(dram_guard, "_cut", Mock(return_value=json.dumps(_FEED)))
+    return ctx, clock, reads
+
+
+def test_invalidate_poll_bounds_each_log_read_by_the_poll_window(monkeypatch, tmp_path):
+    ctx, clock, reads = _poll_fixture(monkeypatch, tmp_path, "no result yet\n")
+    start = clock.now
+
+    with pytest.raises(RuntimeError, match="never appeared"):
+        dram_guard._clear_and_invalidate(
+            ctx, dram_guard.DriverArgs(), {"ip": "10.0.0.2"}, _WORKER_STAMP, _producer_for(), [1], [2]
+        )
+
+    # Each read would take its whole timeout (up to 120 s); none may run past start + 30 s.
+    assert reads and all(at + used <= start + 30.0 for at, used in reads)
+    assert (tmp_path / "invalidate-worker.log").read_text() == "no result yet\n"
+
+
+def test_failed_invalidate_result_still_saves_the_worker_log(monkeypatch, tmp_path):
+    line = "KV hint result; action_type=kv.invalidate status=FAILED failures=None message_id=replay-guard-invalidate\n"
+    ctx, _, _ = _poll_fixture(monkeypatch, tmp_path, line)
+
+    with pytest.raises(RuntimeError, match=r"kv\.invalidate did not complete"):
+        dram_guard._clear_and_invalidate(
+            ctx, dram_guard.DriverArgs(), {"ip": "10.0.0.2"}, _WORKER_STAMP, _producer_for(), [1], [2]
+        )
+    assert (tmp_path / "invalidate-worker.log").read_text() == line
+
+
+class _FakeClient:
+    def __init__(self, instances):
+        self.instances = instances
+        self.sent = []
+
+    async def wait_for_instances(self):
+        return None
+
+    def instance_ids(self):
+        return self.instances
+
+    async def direct(self, payload, target):
+        self.sent.append((payload, target))
+
+        async def replies():
+            yield SimpleNamespace(data=lambda: {"status": "success"})
+
+        return replies()
+
+
+def _run_dispatch(monkeypatch, instances, mode="clear"):
+    """Execute the real in-pod _DISPATCH source against a fake discovery listing."""
+    client = _FakeClient(instances)
+    endpoint = SimpleNamespace(client=lambda: asyncio.sleep(0, result=client))
+    runtime = SimpleNamespace(endpoint=lambda _name: endpoint)
+    fake = SimpleNamespace(dynamo_worker=lambda: lambda fn: lambda: fn(runtime))
+    monkeypatch.setitem(sys.modules, "dynamo", SimpleNamespace(runtime=fake))
+    monkeypatch.setitem(sys.modules, "dynamo.runtime", fake)
+    data = {"endpoint": "ns.backend.clear_kv_blocks", "worker_id": 7, "mode": mode, "payload": {}}
+    monkeypatch.setattr(sys, "argv", ["-c", "pod-uid", "60", json.dumps(data)])
+    monkeypatch.setenv("POD_UID", "pod-uid")
+    try:
+        exec(dram_guard._EXEC + dram_guard._DISPATCH, {"__name__": "__dispatch__"})
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return client
+
+
+def test_dispatch_refuses_when_discovery_lists_another_worker(monkeypatch):
+    with pytest.raises(SystemExit, match="singleton Worker"):
+        _run_dispatch(monkeypatch, [7, 8])
+    with pytest.raises(SystemExit, match="singleton Worker"):
+        _run_dispatch(monkeypatch, [8])
+
+
+def test_dispatch_sends_once_to_the_one_listed_worker(monkeypatch, capsys):
+    client = _run_dispatch(monkeypatch, [7])
+
+    assert client.sent == [({}, 7)]
+    assert '"reply_count": 1' in capsys.readouterr().out
 
 
 def test_dgd_safeguards_version_stays_2():

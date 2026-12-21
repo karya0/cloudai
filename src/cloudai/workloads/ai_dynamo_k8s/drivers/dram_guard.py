@@ -25,12 +25,13 @@ are scored from this run's own artifacts; a claim the evidence does not prove is
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 from urllib.parse import urlsplit
 
@@ -61,7 +62,9 @@ _OWNER = r"[0-9a-f]{32}:[0-9a-f]{32}/[0-9a-f]{16}/[0-9a-f]{32}"
 # Per-attempt deadline of one kubectl exec. Only idempotent reads, waits and status polls pass retries; sends
 # (seed, capture, inference requests, clear_kv_blocks, kv.invalidate) never do.
 _EXEC_SECONDS = 120.0
-_READ_RETRIES = 2  # 8 retried steps x 2 x 120 s = 1920 s; with 14 x 120 + 180 s first attempts, 3780 s < 4200 s
+# The real bound on all driver time is the run's time_limit deadline: every Kubernetes API read, log read, readiness
+# wait and exec takes min(per-call timeout, remaining deadline) from ctx.timeout and raises TimeoutError once it passes.
+_READ_RETRIES = 2
 _INVALIDATE_POLL_SECONDS = 30.0
 _DYN_NAMESPACE_LABEL = "nvidia.com/dynamo-namespace"
 _WORKER_HASH_LABEL = "nvidia.com/dynamo-worker-hash"
@@ -906,15 +909,23 @@ def _clear_and_invalidate(
     )
     if json.loads(reply.splitlines()[-1]) != {"mode": "invalidate", "target": target, "reply_count": 1}:
         raise RuntimeError("kv.invalidate carrier reply does not identify the run's Worker.")
-    # Status poll only: read the Worker log until the hint result appears. Nothing is resent.
-    stop = time.monotonic() + _INVALIDATE_POLL_SECONDS
-    while True:
-        log = _log(ctx, worker, component, "main")
-        result = _invalidate_result(log, message_id)
-        if result is not None or time.monotonic() >= stop:
-            break
-        time.sleep(ctx.timeout(1))
-    _save(ctx, "invalidate-worker.log", log)
+    # Status poll only: read the Worker log until the hint result appears. Nothing is resent. A context whose
+    # deadline is the poll's end bounds every read in it (the log read and its identity checks) by the remaining time.
+    poll = replace(ctx, deadline=min(ctx.deadline, time.monotonic() + _INVALIDATE_POLL_SECONDS))
+    log, result = "", None
+    try:
+        while True:
+            log = _log(poll, worker, component, "main")
+            result = _invalidate_result(log, message_id)
+            if result is not None:
+                break
+            time.sleep(poll.timeout(1))
+    except TimeoutError:
+        if time.monotonic() >= ctx.deadline:
+            raise  # the run's own time_limit, not the poll window
+    finally:
+        if log:
+            _save(ctx, "invalidate-worker.log", log)
     if result is None:
         raise RuntimeError("kv.invalidate result never appeared in the Worker log.")
     _save(ctx, "invalidate-status.txt", result + "\n")
@@ -968,7 +979,7 @@ def _one(rows: list[dict[str, str]], what: str) -> dict[str, str]:
     return rows[0]
 
 
-def _route(ctx: DriverContext, stage: str, worker_id: int) -> str:
+def _route(ctx: DriverContext, stage: str, worker_id: int) -> dict[str, str]:
     route = _one(
         [
             r
@@ -981,12 +992,12 @@ def _route(ctx: DriverContext, stage: str, worker_id: int) -> str:
         route.get("request.outcome") == "success" and route.get("worker_id") == str(worker_id),
         f"{stage} route did not succeed on the run's Worker",
     )
-    return route["request_id"]
+    return route
 
 
 def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation: str, hashes: list[int]) -> dict:
     """Join the warm read: router Guard selection, Worker fetch and delivery, Guard source completion (r24 score.py)."""
-    warm, cold = _route(ctx, "warm", worker_id), _route(ctx, "cold", worker_id)
+    warm, cold = _route(ctx, "warm", worker_id)["request_id"], _route(ctx, "cold", worker_id)["request_id"]
     marker = "Guard cache owner selected for kv.fetch "
     selected = [r for r in _records(ctx, "router-after.log", marker) if r.get("request_id") in (warm, cold)]
     owner = _one([r for r in selected if r["request_id"] == warm], "Guard owner selection for the warm read")
@@ -1055,11 +1066,17 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
         ],
         "remote_deliver key row",
     )
+    delivered = keys.get("block_keys", "").split(":")
     _require(
-        keys.get("source") == endpoint
-        and keys.get("source_incarnation") == incarnation
-        and len(set(keys.get("block_keys", "").split(":"))) == len(hashes),
+        keys.get("source") == endpoint and keys.get("source_incarnation") == incarnation,
         "remote_deliver keys do not match the Guard binding",
+    )
+    # Each key is a 32-byte block hash and a 4-byte suffix in hex (r24); its native hash is the hash's low 8 bytes.
+    _require(
+        len(delivered) == len(hashes)
+        and all(re.fullmatch(r"[0-9a-f]{72}", key) for key in delivered)
+        and {int(key[48:64], 16) for key in delivered} == set(hashes),
+        "remote_deliver keys are not the seeded native hashes",
     )
     source = _one(
         [
@@ -1110,8 +1127,19 @@ def _deltas(ctx: DriverContext, stage: str) -> dict[str, int]:
     return result
 
 
+def _local_deliver(ctx: DriverContext, stage: str) -> int:
+    """Delta of KVCR local_deliver observations over one probe; a series absent from both scrapes counts as 0."""
+    pattern = re.compile(r'^vllm:kvcr_duration_seconds_count\{[^\n]*scope="local_deliver"[^\n]*\}\s+(\S+)$', re.M)
+    before, after = (
+        sum(float(v) for v in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()))
+        for edge in ("before", "after")
+    )
+    _require(after >= before, f"local_deliver count fell during the {stage} probe")
+    return int(after - before)
+
+
 def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size: int, prompt: int) -> dict:
-    """Join vLLM's external load to the Guard delivery with zero local hits (r24 ruling, plan line 14)."""
+    """PROVEN only with the warm request's vLLM load line, zero local hits (counters) and the Guard's delivery."""
     warm, cold = _deltas(ctx, "warm"), _deltas(ctx, "cold")
     _require(
         warm
@@ -1124,15 +1152,23 @@ def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size
         "warm read was not one request loading every seeded block externally with zero local hits",
     )
     _require(cold["external_prefix_cache_hits"] == 0 and cold["prefix_cache_hits"] == 0, "cold control was not cold")
-    loads = [
-        r
-        for r in _records(ctx, "warm-consumer.log", "KVCR load completed ")
-        if r.get("request_id") == delivery["request_id"] and r.get("op") == delivery["op"]
-    ]
-    if loads:
-        loaded = set(_one(loads, "vLLM load").get("block_keys", "").split(":"))
-        _require(loaded == set(delivery["keys"].split(":")), "vLLM load names other keys")
-    return {"warm": warm, "cold": cold, "vllm_load_line": "present" if loads else "absent (counters ruling, r24)"}
+    local = _local_deliver(ctx, "warm")
+    _require(local == 0, f"warm read made {local} KVCR local_deliver observations (a local KVCR-tier hit)")
+    # Request-scoped: the warm request's load line is matched on its request ID alone, then its op must be the Guard's.
+    load = _one(
+        [
+            r
+            for r in _records(ctx, "warm-consumer.log", "KVCR load completed ")
+            if r.get("request_id") == delivery["request_id"]
+        ],
+        "vLLM KVCR load line for the warm request",
+    )
+    _require(load.get("op") == delivery["op"], "vLLM load line is for another operation than the Guard delivery")
+    _require(
+        set(load.get("block_keys", "").split(":")) == set(delivery["keys"].split(":")),
+        "vLLM load names other keys than the Guard delivered",
+    )
+    return {"warm": warm, "cold": cold, "local_deliver_delta": local, "vllm_load_line": "present"}
 
 
 def _claims(
@@ -1178,6 +1214,11 @@ def _claims(
         return delivery
 
     guard = claim("Guard served", logs, served)
+    # Evidence only, no verdict: the warm route's router overlap_blocks (4 would mean the emptying missed the router).
+    try:
+        guard["warm_route_overlap_blocks"] = _route(ctx, "warm", worker_id).get("overlap_blocks", "absent")
+    except (ValueError, KeyError, TypeError, OSError):
+        guard["warm_route_overlap_blocks"] = "unavailable"
     prom = [f"{stage}-{edge}.prom" for stage in ("warm", "cold") for edge in ("before", "after")]
     if guard["status"] == "PROVEN":
         reused = claim(
@@ -1197,8 +1238,31 @@ def _claims(
     return [survived, guard, reused, latency]
 
 
+_CLAIMS = ("cache survived", "Guard served", "consumer reused", "latency improved")
+
+
 def run(ctx: DriverContext, args: DriverArgs) -> None:
     """Seed one worker, empty its own copies, read from the Guard, run a cold control and score the four claims."""
+    try:
+        _run(ctx, args)
+    except BaseException as error:
+        # Every exit path leaves a four-claims.json; on failure every claim is MISSING with the failure reason.
+        failed = [
+            {
+                "claim": name,
+                "status": "MISSING",
+                "evidence": [],
+                "detail": f"driver failed: {type(error).__name__}: {error}",
+            }
+            for name in _CLAIMS
+        ]
+        # An OSError means it was already written by the run itself, or the output dir is unusable.
+        with contextlib.suppress(OSError):
+            _save(ctx, "four-claims.json", failed)
+        raise
+
+
+def _run(ctx: DriverContext, args: DriverArgs) -> None:
     if args.frontend_component.casefold() == args.worker_component.casefold():
         raise ValueError("Frontend and worker must be distinct DGD components.")
     control_names = ("main", "kvcr-service", _GUARD_PRODUCER)
