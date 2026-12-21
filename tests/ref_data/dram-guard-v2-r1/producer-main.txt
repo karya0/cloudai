@@ -1,0 +1,3 @@
+KVCR pod identity: pod_uid=00000000-0000-0000-0000-000000000001 pod_ip=10.0.0.1
+KVCR peer identity: control_endpoint=tcp://10.0.0.1:23280 peer_incarnation=2ed4eea1c608422fae81f933b48bf437
+Registering endpoint: namespace=test-ns, component=backend, endpoint=generate, instance_id=10c752b2e8a566

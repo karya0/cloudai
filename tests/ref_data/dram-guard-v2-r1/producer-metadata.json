@@ -1,0 +1,99 @@
+{
+ "worker": {
+  "endpoints": {
+   "e": {
+    "type": "Endpoint",
+    "namespace": "test-ns",
+    "component": "backend",
+    "endpoint": "generate",
+    "instance_id": 4722757630207334
+   }
+  }
+ },
+ "state_agent": {
+  "event_sources": {
+   "source": {
+    "type": "EventSource",
+    "topic": "kv-state-sources-v2",
+    "scope": {
+     "kind": "endpoint",
+     "endpoint": {
+      "component": "backend",
+      "name": "generate",
+      "namespace": "test-ns"
+     }
+    },
+    "metadata": {
+     "cache_owner_id": {
+      "pool": {
+       "cluster_id": 217020518514230019,
+       "indexer_domain": {
+        "cache_semantics": {
+         "digest": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+         "source": "explicit"
+        },
+        "routing_scope": {
+         "digest": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+         "source": "explicit"
+        }
+       }
+      },
+      "slot": {
+       "digest": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+       "source": "explicit"
+      }
+     },
+     "publisher_id": 3581648220082870,
+     "global_dp_rank": 0,
+     "kv_block_size": 64
+    }
+   },
+   "attachment": {
+    "type": "EventSource",
+    "topic": "kv-state-attachments-v2",
+    "scope": {
+     "kind": "endpoint",
+     "endpoint": {
+      "component": "backend",
+      "name": "generate",
+      "namespace": "test-ns"
+     }
+    },
+    "metadata": {
+     "cache_owner_id": {
+      "pool": {
+       "cluster_id": 217020518514230019,
+       "indexer_domain": {
+        "cache_semantics": {
+         "digest": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+         "source": "explicit"
+        },
+        "routing_scope": {
+         "digest": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+         "source": "explicit"
+        }
+       }
+      },
+      "slot": {
+       "digest": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+       "source": "explicit"
+      }
+     },
+     "publisher_id": 3581648220082870,
+     "producer_instance": {
+      "instance_id": 4722757630207334,
+      "namespace": "test-ns",
+      "component": "backend",
+      "endpoint": "generate"
+     },
+     "worker": {
+      "dp_rank": 0,
+      "worker_id": 4722757630207334
+     },
+     "raw_zmq_endpoint": "tcp://10.0.0.1:23080",
+     "raw_topic": "b63c8253127ddaf1"
+    }
+   }
+  }
+ }
+}

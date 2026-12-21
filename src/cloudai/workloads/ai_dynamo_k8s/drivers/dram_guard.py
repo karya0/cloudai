@@ -246,12 +246,10 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
         or source_meta["kv_block_size"] != args.block_size
     ):
         raise RuntimeError("The source advertisement differs from its attachment.")
-    owner, publisher = _only(
-        re.findall(rf"KV state source advertised\s+cache_owner=({_OWNER})\s+publisher_id=(\d+)", helper),
-        "worker cache owner and publisher",
-    )
-    if _owner_string(source_meta["cache_owner_id"]) != owner or int(publisher) != source_meta["publisher_id"]:
-        raise RuntimeError("The advertised source differs from the helper startup identity.")
+    # v2 helpers do not log the owner; take it from the kv-state-sources-v2 discovery record.
+    owner, publisher = _owner_string(source_meta["cache_owner_id"]), source_meta["publisher_id"]
+    if not re.fullmatch(_OWNER, owner) or type(publisher) is not int:
+        raise RuntimeError("The advertised source has no valid cache owner and publisher.")
     _require_slot_zero(component, pod, owner)
     raw_endpoint = urlsplit(ad["raw_zmq_endpoint"])
     if (
@@ -268,7 +266,7 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
         endpoint,
         incarnation,
         owner,
-        int(publisher),
+        publisher,
         worker_id,
         namespace,
         ad["raw_zmq_endpoint"],
@@ -294,6 +292,10 @@ def _owner_string(raw: dict) -> str:
     domain = pool["indexer_domain"]
 
     def hex_identity(value: Any) -> str:
+        if isinstance(value, dict):  # v2: {"digest": [...], "source": ...}
+            value = value["digest"]
+        if isinstance(value, int):  # v2 cluster_id
+            return f"{value:016x}"
         return value if isinstance(value, str) else bytes(value).hex()
 
     return (

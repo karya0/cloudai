@@ -16,6 +16,7 @@
 
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -268,3 +269,35 @@ def test_run_requires_the_one_worker_pod_through_the_real_selector(monkeypatch, 
         # run() reads the producer twice: once at start and once to re-check its identity after capture.
         assert reached == ["a-uid", "a-uid"]
     _assert_nothing_deleted(ctx)
+
+
+# Trimmed, anonymized replay of the identity-bearing lines and discovery records of a real v2 worker.
+_R1 = Path(__file__).parents[3] / "ref_data" / "dram-guard-v2-r1"
+
+
+def test_producer_replays_r1_v2_discovery_identity(monkeypatch, tmp_path):
+    logs = {c: (_R1 / f"producer-{c.replace('kv-', '')}.txt").read_text() for c in ("main", "kv-state-agent")}
+    assert "KV state source advertised" not in logs["kv-state-agent"]  # the v1 line r1 never printed
+    records = json.loads((_R1 / "producer-metadata.json").read_text())
+    stamp = {
+        "name": "dgd-worker-0",
+        "uid": "00000000-0000-0000-0000-000000000001",
+        "ip": "10.0.0.1",
+    }
+    # The digest env is not in the r1 evidence; any literal 64-hex value passes the driver's check.
+    env = [SimpleNamespace(name="KVCR_COMPATIBILITY_DIGEST", value="ab" * 32)]
+    pod = SimpleNamespace(
+        spec=SimpleNamespace(containers=[SimpleNamespace(name="main", env=env)]),
+        metadata=SimpleNamespace(labels={"grove.io/podclique-pod-index": "0"}),
+    )
+    monkeypatch.setattr(dram_guard, "_same", Mock(return_value=pod))
+    monkeypatch.setattr(dram_guard, "_log", lambda _c, _s, _component, container: logs[container])
+    monkeypatch.setattr(dram_guard, "_metadata", lambda _c, _s, suffix: records["state_agent" if suffix else "worker"])
+
+    producer = dram_guard._producer(_ctx(tmp_path), dram_guard.DriverArgs(), stamp, "producer")
+
+    source = next(r for r in records["state_agent"]["event_sources"].values() if r["topic"] == "kv-state-sources-v2")
+    assert dram_guard._owner_string(source["metadata"]["cache_owner_id"]) == _SLOT_ZERO
+    assert (producer.owner, producer.publisher, producer.worker_id) == (_SLOT_ZERO, 3581648220082870, 0x10C752B2E8A566)
+    assert (producer.raw_endpoint, producer.raw_topic) == ("tcp://10.0.0.1:23080", "b63c8253127ddaf1")
+    assert producer.incarnation == "2ed4eea1c608422fae81f933b48bf437"
