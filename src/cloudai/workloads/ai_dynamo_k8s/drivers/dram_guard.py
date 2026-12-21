@@ -1128,14 +1128,32 @@ def _deltas(ctx: DriverContext, stage: str) -> dict[str, int]:
 
 
 def _local_deliver(ctx: DriverContext, stage: str) -> int:
-    """Delta of KVCR local_deliver observations over one probe; a series absent from both scrapes counts as 0."""
-    pattern = re.compile(r'^vllm:kvcr_duration_seconds_count\{[^\n]*scope="local_deliver"[^\n]*\}\s+(\S+)$', re.M)
-    before, after = (
-        sum(float(v) for v in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()))
-        for edge in ("before", "after")
-    )
-    _require(after >= before, f"local_deliver count fell during the {stage} probe")
-    return int(after - before)
+    """
+    Per-series delta of KVCR local_deliver observations over one probe: 0, or ValueError if any series moved.
+
+    A series absent from both scrapes counts as 0. Series are compared one by one, never summed first, so a rise in one
+    series cannot be cancelled by a fall or disappearance in another.
+    """
+    pattern = re.compile(r'^vllm:kvcr_duration_seconds_count(\{[^\n]*scope="local_deliver"[^\n]*\})\s+(\S+)$', re.M)
+    scrapes = []
+    for edge in ("before", "after"):
+        series: dict[str, float] = {}
+        for labels, value in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()):
+            _require(labels not in series, f"duplicate local_deliver series {labels} in {stage}-{edge}.prom")
+            series[labels] = float(value)
+        scrapes.append(series)
+    before, after = scrapes
+    for labels in sorted(before.keys() | after.keys()):
+        _require(
+            labels in before and labels in after,
+            f"local_deliver series {labels} appeared or disappeared during the {stage} probe",
+        )
+        _require(after[labels] >= before[labels], f"local_deliver series {labels} fell during the {stage} probe")
+        _require(
+            after[labels] == before[labels],
+            f"local_deliver series {labels} rose by {after[labels] - before[labels]:g} during the {stage} probe",
+        )
+    return 0
 
 
 def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size: int, prompt: int) -> dict:
@@ -1152,8 +1170,7 @@ def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size
         "warm read was not one request loading every seeded block externally with zero local hits",
     )
     _require(cold["external_prefix_cache_hits"] == 0 and cold["prefix_cache_hits"] == 0, "cold control was not cold")
-    local = _local_deliver(ctx, "warm")
-    _require(local == 0, f"warm read made {local} KVCR local_deliver observations (a local KVCR-tier hit)")
+    local = _local_deliver(ctx, "warm")  # raises unless every local_deliver series is unchanged (a local KVCR-tier hit)
     # Request-scoped: the warm request's load line is matched on its request ID alone, then its op must be the Guard's.
     load = _one(
         [
@@ -1164,6 +1181,8 @@ def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size
         "vLLM KVCR load line for the warm request",
     )
     _require(load.get("op") == delivery["op"], "vLLM load line is for another operation than the Guard delivery")
+    # An explicit non-success result is a failed load; a row with no result field is not treated as one.
+    _require(load.get("result", "success") == "success", f"vLLM load line reports result={load.get('result')}")
     _require(
         set(load.get("block_keys", "").split(":")) == set(delivery["keys"].split(":")),
         "vLLM load names other keys than the Guard delivered",

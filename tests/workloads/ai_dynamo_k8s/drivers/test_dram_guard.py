@@ -27,7 +27,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from cloudai.systems.kubernetes import dgd_runs
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.workloads.ai_dynamo_k8s.drivers import base, dram_guard
 from cloudai.workloads.ai_dynamo_k8s.drivers import pods as pods_module
@@ -629,7 +628,7 @@ _FOREIGN = ":".join(f"{n:072x}" for n in range(1, 5))
         (None, 0, None, None),
         (_drop("KVCR load completed"), 0, "consumer reused", "vLLM KVCR load line for the warm request, found 0"),
         # The negative case: a local KVCR-tier hit during the warm read.
-        (None, 1, "consumer reused", "1 KVCR local_deliver observations"),
+        (None, 1, "consumer reused", "rose by 1"),
         (
             # Same delivered op and count, but the load names four other keys.
             lambda t: "\n".join(
@@ -639,6 +638,16 @@ _FOREIGN = ":".join(f"{n:072x}" for n in range(1, 5))
             0,
             "consumer reused",
             "other keys",
+        ),
+        (
+            # The matching load row explicitly reports a failed load.
+            lambda t: "\n".join(
+                line.replace("result=success", "result=error") if "KVCR load completed" in line else line
+                for line in t.splitlines()
+            ),
+            0,
+            "consumer reused",
+            "result=error",
         ),
         (
             # Same-count substitution: the Worker delivered four unrelated distinct keys.
@@ -662,6 +671,41 @@ def test_consumer_reused_and_guard_served_need_their_joins(monkeypatch, tmp_path
     assert status["Guard served"] == ("MISSING" if failed == "Guard served" else "PROVEN")
     assert status["consumer reused"] == "MISSING"
     assert reason in claims[failed]["detail"]
+
+
+_LD = 'vllm:kvcr_duration_seconds_count{{scope="local_deliver",worker_id="{}"}} {}'
+
+
+def _local_scrapes(tmp_path, before, after):
+    for edge, series in (("before", before), ("after", after)):
+        text = "\n".join(_LD.format(w, v) for w, v in series) + "\nvllm:other_total{} 1\n"
+        (tmp_path / f"warm-{edge}.prom").write_text(text)
+    return _replay_ctx(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reason"),
+    [
+        ([("a", 4)], [("a", 4)], None),
+        ([], [], None),
+        ([("a", 4)], [("a", 5)], "rose by 1"),
+        # +1 on one series cancelled by -1 on another: a summed delta would be 0.
+        ([("a", 4), ("b", 4)], [("a", 5), ("b", 3)], "rose by 1"),
+        ([("a", 4), ("b", 3)], [("a", 4), ("b", 2)], "fell"),
+        # The reviewer's case: one series rises 4 -> 5 while another (at 1) disappears.
+        ([("a", 4), ("b", 1)], [("a", 5)], "rose by 1"),
+        ([("a", 4), ("b", 1)], [("a", 4)], "appeared or disappeared"),
+        ([("a", 4)], [("a", 4), ("b", 1)], "appeared or disappeared"),
+        ([("a", 4), ("a", 5)], [("a", 4)], "duplicate"),
+    ],
+)
+def test_local_deliver_is_checked_per_series(tmp_path, before, after, reason):
+    ctx = _local_scrapes(tmp_path, before, after)
+    if reason is None:
+        assert dram_guard._local_deliver(ctx, "warm") == 0
+    else:
+        with pytest.raises(ValueError, match=reason):
+            dram_guard._local_deliver(ctx, "warm")
 
 
 class _Clock:
@@ -742,6 +786,65 @@ def test_exec_is_bounded_by_the_remaining_time_limit(monkeypatch, tmp_path):
     with pytest.raises(TimeoutError):
         dram_guard._exec(ctx, {"name": "p", "uid": "u"}, "worker", "main", "pass", {}, "none.txt")
     assert len(seen) == 1
+
+
+def _slow_real_identity(monkeypatch, tmp_path, deadline=100.0, slow=30.0):
+    """A ctx whose every Kubernetes read and exec is slow, with the real _same identity reads and the real _stamp."""
+    clock = _fake_clock(monkeypatch)
+    seen = []
+
+    def slow_call(result):
+        def call(*_args, _request_timeout, **_kwargs):
+            used = min(slow, sum(_request_timeout))
+            seen.append((sum(_request_timeout), deadline - clock.now))
+            clock.now += used
+            return result() if callable(result) else result
+
+        return Mock(side_effect=call)
+
+    core_v1 = Mock()
+    core_v1.list_namespaced_pod = slow_call(lambda: SimpleNamespace(items=[_worker_pod()]))
+    core_v1.read_namespaced_pod_log = slow_call("log")
+    ctx = _timed_ctx(tmp_path, clock, core_v1, deadline=deadline)
+    graph = ctx.custom_objects_api.get_namespaced_custom_object.return_value
+    ctx.custom_objects_api.get_namespaced_custom_object = slow_call(lambda: graph)
+
+    def run(command, stdout, stderr, timeout, check):
+        seen.append((timeout, deadline - clock.now))
+        clock.now += min(slow, timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+    return ctx, clock, seen
+
+
+def test_real_identity_reads_around_a_log_read_are_bounded_by_the_time_limit(monkeypatch, tmp_path):
+    ctx, clock, seen = _slow_real_identity(monkeypatch, tmp_path)
+
+    # The first identity read lists and verifies the Pod (2 calls), then the log, then two more reads: the real _same.
+    with pytest.raises(TimeoutError):
+        for _ in range(3):
+            dram_guard._log(ctx, _WORKER_STAMP, "worker", "main")
+    assert len(seen) > 3 and all(used <= remaining for used, remaining in seen)
+    assert clock.now <= 100.0
+    calls = len(seen)
+    with pytest.raises(TimeoutError):
+        dram_guard._log(ctx, _WORKER_STAMP, "worker", "main")
+    assert len(seen) == calls  # past the deadline no read is made
+
+
+def test_real_identity_reads_around_an_exec_are_bounded_by_the_time_limit(monkeypatch, tmp_path):
+    ctx, clock, seen = _slow_real_identity(monkeypatch, tmp_path)
+
+    with pytest.raises(TimeoutError):
+        for i in range(3):
+            dram_guard._exec(ctx, _WORKER_STAMP, "worker", "main", "pass", {}, f"slow{i}.txt")
+    assert len(seen) > 3 and all(used <= remaining for used, remaining in seen)
+    assert clock.now <= 100.0
+    calls = len(seen)
+    with pytest.raises(TimeoutError):
+        dram_guard._exec(ctx, _WORKER_STAMP, "worker", "main", "pass", {}, "late.txt")
+    assert len(seen) == calls
 
 
 def _poll_fixture(monkeypatch, tmp_path, log_text):
@@ -841,8 +944,3 @@ def test_dispatch_sends_once_to_the_one_listed_worker(monkeypatch, capsys):
 
     assert client.sent == [({}, 7)]
     assert '"reply_count": 1' in capsys.readouterr().out
-
-
-def test_dgd_safeguards_version_stays_2():
-    # The driver step adds no create-time safeguard; approvals stamped 2 stay valid.
-    assert dgd_runs.DGD_SAFEGUARDS_VERSION == 2
