@@ -210,7 +210,9 @@ class TestCreateOwnedDgd:
         api = k8s_system.custom_objects_api
         with (
             patch("subprocess.run") as mock_run,
-            patch.object(api, "create_namespaced_custom_object", side_effect=client.ApiException(status=status)),
+            patch.object(
+                api, "create_namespaced_custom_object", side_effect=client.ApiException(status=status)
+            ) as mock_create,
             patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=404)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
         ):
@@ -218,6 +220,7 @@ class TestCreateOwnedDgd:
             with pytest.raises(expected):
                 k8s_system.create_owned_dgd(dgd_spec())
 
+        mock_create.assert_called_once()  # create-only: a refused create is never retried
         mock_run.assert_not_called()
         mock_delete.assert_not_called()
 

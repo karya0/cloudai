@@ -15,13 +15,16 @@
 # limitations under the License.
 
 import json
+import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from cloudai.systems.kubernetes import dgd_runs
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
@@ -113,6 +116,9 @@ def test_seed_waits_on_the_copy_feed_in_kvcr_service(monkeypatch, tmp_path):
     assert (stamp, component, container, script) == (frontend, "Frontend", "kvcr-service", dram_guard._WAIT_SEED)
     assert data == {"path": "/guard-residency/confirmed-copies.json", "endpoint": _GUARD, "hashes": [41, 42]}
     assert artifact == "confirmed-copies-seed.json"
+    assert exec_.call_args.kwargs == {"retries": dram_guard._READ_RETRIES}
+    # The seed itself is a send: never retried.
+    assert exec_.call_args_list[0].kwargs == {}
 
 
 def _ctx(tmp_path, core_v1=None):
@@ -148,6 +154,9 @@ def _patch_run(monkeypatch, seed=None):
     monkeypatch.setattr(dram_guard, "_log_to", Mock())
     monkeypatch.setattr(dram_guard, "_hashes", Mock(return_value=[3]))
     monkeypatch.setattr(dram_guard, "_seed", seed or Mock())
+    monkeypatch.setattr(dram_guard, "_guard_producer", Mock())
+    monkeypatch.setattr(dram_guard, "_clear_and_invalidate", Mock())
+    monkeypatch.setattr(dram_guard, "_claims", Mock(return_value=[]))
     probe = Mock(return_value=1.0)
     monkeypatch.setattr(dram_guard, "_probe", probe)
     return worker, probe, wait
@@ -185,7 +194,9 @@ def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path)
     # No bootstrap publication and no inventory read: only the capture and the two copy-feed cuts.
     artifacts = [c.args[6] for c in exec_.call_args_list]
     assert artifacts == ["native-frames.jsonl", "confirmed-copies-before.json", "confirmed-copies-after.json"]
+    dram_guard._clear_and_invalidate.assert_called_once()
     assert (tmp_path / "dram-guard-result.json").exists()
+    assert (tmp_path / "four-claims.json").exists()
 
 
 def test_cut_reads_the_v2_copy_feed_through_kvcr_service(monkeypatch, tmp_path):
@@ -301,3 +312,299 @@ def test_producer_replays_r1_v2_discovery_identity(monkeypatch, tmp_path):
     assert (producer.owner, producer.publisher, producer.worker_id) == (_SLOT_ZERO, 3581648220082870, 0x10C752B2E8A566)
     assert (producer.raw_endpoint, producer.raw_topic) == ("tcp://10.0.0.1:23080", "b63c8253127ddaf1")
     assert producer.incarnation == "2ed4eea1c608422fae81f933b48bf437"
+
+
+# Clear-and-invalidate (ruling C). Worker identity of the replay: DGD "graph" in namespace "bench", run "replay".
+_WORKER_ID = 2125561218019640
+_RUNTIME_NS = "bench-graph-2b151f46"
+_REPLAY = Path(__file__).parents[3] / "ref_data" / "dram-guard-v2-clear"
+_R24_HASHES = [8498126366148878364, 320462051779686362, 6673584948444819451, 10944118617442981928]
+_REPLAY_GUARD = "tcp://10.0.0.2:23380"
+
+
+def _producer_for(namespace=_RUNTIME_NS):
+    return dram_guard._Producer(
+        "tcp://10.0.0.1:23280", "inc", "owner", 1, _WORKER_ID, namespace, "tcp://10.0.0.1:23080", "t", "d" * 64
+    )
+
+
+def _worker_pod(uid="worker-uid", owner_uid="graph-uid", **labels):
+    base = {
+        COMPONENT_LABEL: "worker",
+        GRAPH_LABEL: "graph",
+        RUN_ID_LABEL: "replay",
+        "nvidia.com/dynamo-namespace": "bench-graph",
+        "nvidia.com/dynamo-worker-hash": "2b151f46",
+    }
+    owner = SimpleNamespace(
+        controller=True, api_version="nvidia.com/v1beta1", kind="DynamoGraphDeployment", name="graph", uid=owner_uid
+    )
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="graph-worker-0",
+            uid=uid,
+            labels={**base, **labels},
+            namespace="bench",
+            deletion_timestamp=None,
+            owner_references=[owner],
+        ),
+        status=SimpleNamespace(pod_ip="10.0.0.1", container_statuses=[]),
+    )
+
+
+def _replay_ctx(tmp_path, core_v1=None):
+    ctx = replace(_ctx(tmp_path, core_v1), run_id="replay", deadline=time.monotonic() + 600)
+    ctx.custom_objects_api.get_namespaced_custom_object.return_value = {
+        "metadata": {"uid": "graph-uid", "name": "graph", "namespace": "bench", "labels": {RUN_ID_LABEL: "replay"}}
+    }
+    return ctx
+
+
+_WORKER_STAMP = {"name": "graph-worker-0", "uid": "worker-uid", "ip": "10.0.0.1", "containers": {}}
+
+
+@pytest.mark.parametrize(
+    ("pod", "namespace", "error"),
+    [
+        (_worker_pod(owner_uid="dram-guard-graph-uid"), _RUNTIME_NS, "belongs to another graph"),
+        (_worker_pod(**{"nvidia.com/dynamo-namespace": "bench-dram-guard-r27"}), _RUNTIME_NS, "not this run's own"),
+        (_worker_pod(**{GRAPH_LABEL: "dram-guard-r27"}), _RUNTIME_NS, "Expected one worker, found 0"),
+        (_worker_pod(), "bench-dram-guard-r27-2b151f46", "not this run's own"),
+    ],
+)
+def test_clear_refuses_a_foreign_dgd_or_worker_and_sends_nothing(monkeypatch, tmp_path, pod, namespace, error):
+    core_v1 = Mock()
+    core_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
+    run = Mock()
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=error):
+        dram_guard._clear_and_invalidate(
+            _replay_ctx(tmp_path, core_v1),
+            dram_guard.DriverArgs(),
+            {"ip": "10.0.0.2"},
+            _WORKER_STAMP,
+            _producer_for(namespace),
+            _R24_HASHES,
+            [5000, 5001],
+        )
+    run.assert_not_called()
+    assert not (tmp_path / "clear-result.jsonl").exists()
+
+
+def _kubectl(outputs):
+    """Fake subprocess.run: each call writes its next (returncode, stdout) or raises it."""
+    calls = []
+
+    def run(command, stdout, stderr, timeout, check):
+        calls.append(command)
+        result = outputs.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        code, text = result
+        stdout.write(text)
+        return SimpleNamespace(returncode=code)
+
+    return run, calls
+
+
+_CLEAR_OK = '{"status": "success"}\n{"mode": "clear", "target": 2125561218019640, "reply_count": 1}\n'
+
+
+@pytest.mark.parametrize(
+    ("outputs", "sent", "error"),
+    [
+        ([(1, "")], 1, RuntimeError),
+        ([subprocess.TimeoutExpired("kubectl", 1)], 1, subprocess.TimeoutExpired),
+        ([(0, _CLEAR_OK.replace("success", "error"))], 1, RuntimeError),
+        ([(0, _CLEAR_OK), (1, "")], 2, RuntimeError),
+        ([(0, _CLEAR_OK), subprocess.TimeoutExpired("kubectl", 1)], 2, subprocess.TimeoutExpired),
+    ],
+)
+def test_clear_and_invalidate_are_sent_once_never_retried(monkeypatch, tmp_path, outputs, sent, error):
+    run, calls = _kubectl(outputs)
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+    monkeypatch.setattr(dram_guard, "_same", Mock(return_value=_worker_pod()))
+    log = Mock()
+    monkeypatch.setattr(dram_guard, "_log", log)
+
+    with pytest.raises(error):
+        dram_guard._clear_and_invalidate(
+            _replay_ctx(tmp_path), dram_guard.DriverArgs(), {"ip": "10.0.0.2"}, _WORKER_STAMP, _producer_for(), [1], [2]
+        )
+    assert len(calls) == sent
+    assert [json.loads(c[-1])["mode"] for c in calls] == ["clear", "invalidate"][:sent]
+    log.assert_not_called()
+
+
+def test_reads_retry_and_keep_each_failed_attempt(monkeypatch, tmp_path):
+    run, calls = _kubectl([(1, "partial"), subprocess.TimeoutExpired("kubectl", 1), (0, "feed")])
+    monkeypatch.setattr(dram_guard.subprocess, "run", run)
+    monkeypatch.setattr(dram_guard, "_same", Mock())
+    stamp = {"name": "front", "uid": "front-uid"}
+
+    feed = dram_guard._exec(
+        _replay_ctx(tmp_path), stamp, "Frontend", "kvcr-service", dram_guard._READ, {}, "cut.json", retries=3
+    )
+
+    assert (feed, len(calls)) == ("feed", 3)
+    assert (tmp_path / "cut.json.attempt1").read_text() == "partial"
+    assert (tmp_path / "cut.json.attempt2").exists() and (tmp_path / "cut.json.attempt2.stderr").exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "result"),
+    [
+        ("status=COMPLETED reason=None failures=None message_id=m", "ok"),
+        ("status=COMPLETED reason=None failures=None message_id=other", None),
+        ("status=FAILED reason=None failures=None message_id=m", "error"),
+        ("status=COMPLETED reason=None failures=['protected'] message_id=m", "error"),
+        ("status=COMPLETED reason=protected failures=None message_id=m", "error"),
+    ],
+)
+def test_invalidate_result_requires_completed_and_unprotected(line, result):
+    log = f"x DEBUG kvcr.hints.dispatcher KV hint result; action_id=a1 action_type=kv.invalidate {line}\n"
+    if result == "error":
+        with pytest.raises(RuntimeError, match=r"kv\.invalidate"):
+            dram_guard._invalidate_result(log, "m")
+    else:
+        assert (dram_guard._invalidate_result(log, "m") is None) == (result is None)
+
+
+def _bump(prom, deltas):
+    lines = []
+    for line in prom.splitlines():
+        name, value = line.rsplit(" ", 1)
+        metric = name.split("{", 1)[0].removeprefix("vllm:").removesuffix("_total")
+        lines.append(f"{name} {float(value) + deltas.get(metric, 0)}")
+    return "\n".join(lines) + "\n"
+
+
+def _replay(monkeypatch, tmp_path, router=None):
+    """Drive run() end to end against the trimmed, anonymized r24 consumer-read responses."""
+    frontend = {
+        "name": "graph-frontend-0",
+        "uid": "frontend-uid",
+        "ip": "10.0.0.2",
+        "containers": {"main": "c://m", "kvcr-service": "c://k", "guard-kv-producer": "c://g"},
+    }
+    worker = dict(_WORKER_STAMP)
+    monkeypatch.setattr(dram_guard, "_wait_containers", Mock(return_value=frontend))
+    monkeypatch.setattr(dram_guard, "wait_for_pod", Mock(side_effect=[worker, frontend]))
+    monkeypatch.setattr(dram_guard, "_stamp", lambda pod, _: pod)
+    monkeypatch.setattr(dram_guard, "_producer", Mock(return_value=_producer_for()))
+    monkeypatch.setattr(dram_guard, "_hashes", Mock(return_value=_R24_HASHES))
+    pods = {"worker": _worker_pod(), "Frontend": SimpleNamespace()}
+    monkeypatch.setattr(dram_guard, "_same", lambda _ctx, component, _stamp: pods[component])
+    scope = {"worker_uid": "worker-uid", "kv_state_endpoint": f"{_RUNTIME_NS}/backend/generate", "rank": 0}
+    logs = {
+        "main@worker": (_REPLAY / "worker.txt").read_text(),
+        "main@Frontend": router if router is not None else (_REPLAY / "router.txt").read_text(),
+        "kvcr-service@Frontend": (_REPLAY / "guard.txt").read_text(),
+        "guard-kv-producer@Frontend": "KVCR Guard producer scope: " + json.dumps(scope) + "\n",
+    }
+    monkeypatch.setattr(dram_guard, "_log", lambda _ctx, _s, component, container: logs[f"{container}@{component}"])
+    warm_after = (_REPLAY / "metrics-after.prom").read_text()
+    prompt = 4 * 64 + 1
+    feed = json.dumps(
+        {
+            "guard_incarnation": "eacdc8a3335149688d2ac1b9b7b4a176",
+            "guard_endpoint": _REPLAY_GUARD,
+            "complete_native_ids": _R24_HASHES,
+        }
+    )
+    responses = {
+        "native-frames.jsonl": "",
+        "seed-result.jsonl": json.dumps({"seed_target": _WORKER_ID, "message_id": "replay-guard-seed"}),
+        "clear-result.jsonl": '{"status": "success", "message": "KV cache cleared"}\n'
+        + json.dumps({"mode": "clear", "target": _WORKER_ID, "reply_count": 1}),
+        "invalidate-result.jsonl": json.dumps({"index": 0, "token_ids": [35], "finish_reason": "length"})
+        + "\n"
+        + json.dumps({"mode": "invalidate", "target": _WORKER_ID, "reply_count": 1}),
+        "warm-before.prom": (_REPLAY / "metrics-before.prom").read_text(),
+        "warm-after.prom": warm_after,
+        "cold-before.prom": warm_after,
+        "cold-after.prom": _bump(warm_after, {"prefix_cache_queries": prompt, "external_prefix_cache_queries": prompt}),
+        "warm-response.json": json.dumps({"elapsed_ms": 81.9}),
+        "cold-response.json": json.dumps({"elapsed_ms": 60.1}),
+    }
+    calls = []
+
+    def exec_(ctx, stamp, component, container, script, data, artifact, seconds=120.0, retries=0):
+        calls.append(SimpleNamespace(script=script, data=data, artifact=artifact, retries=retries))
+        text = feed if artifact.startswith("confirmed-copies-") else responses[artifact]
+        (ctx.output_dir / artifact).write_text(text)
+        return text
+
+    monkeypatch.setattr(dram_guard, "_exec", exec_)
+    ctx = _replay_ctx(tmp_path)
+    dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+    _assert_nothing_deleted(ctx)
+    claims = json.loads((tmp_path / "four-claims.json").read_text())
+    return calls, {c["claim"]: c for c in claims}
+
+
+def test_replay_clear_invalidate_read_scores_four_claims(monkeypatch, tmp_path):
+    calls, claims = _replay(monkeypatch, tmp_path)
+
+    assert {name: c["status"] for name, c in claims.items()} == {
+        "cache survived": "MISSING",
+        "Guard served": "PROVEN",
+        "consumer reused": "PROVEN",
+        "latency improved": "MISSING",
+    }
+    survived = claims["cache survived"]
+    assert survived["evidence"] == [f"confirmed-copies-{s}.json" for s in ("seed", "before", "cleared", "after")]
+    assert "ruling C" in survived["detail"] and "listed every seeded block" in survived["detail"]
+    served = claims["Guard served"]["detail"]
+    assert (served["op"], served["bytes"]) == ("588221500886495", 29360128)
+    assert served["request_id"] == "2ca29d97-8af8-4ab5-993c-443605dc7466-8d227852"
+    reused = claims["consumer reused"]["detail"]
+    assert reused["warm"] == {
+        "prefix_cache_queries": 257,
+        "prefix_cache_hits": 0,
+        "external_prefix_cache_queries": 257,
+        "external_prefix_cache_hits": 256,
+    }
+    assert reused["vllm_load_line"].startswith("absent")
+    for claim in claims.values():
+        assert all((tmp_path / path).is_file() for path in claim["evidence"])
+    producer = json.loads((tmp_path / "guard-kv-producer.json").read_text())
+    assert (producer["container_id"], producer["scope"]["worker_uid"]) == ("c://g", "worker-uid")
+    assert "status=COMPLETED" in (tmp_path / "invalidate-status.txt").read_text()
+
+    # Send-once: one clear and one invalidate on the run's own runtime namespace, neither retried.
+    dispatches = [c for c in calls if c.script == dram_guard._DISPATCH]
+    assert [(c.data["mode"], c.data["endpoint"], c.retries) for c in dispatches] == [
+        ("clear", f"{_RUNTIME_NS}.backend.clear_kv_blocks", 0),
+        ("invalidate", f"{_RUNTIME_NS}.backend.generate", 0),
+    ]
+    invalidate = dispatches[1].data["payload"]
+    assert invalidate["kv_hint"]["actions"][0]["payload"]["block_hashes"] == _R24_HASHES
+    assert not set(invalidate["token_ids"]) & set(range(1000, 5000))  # measured, primer, cold and warmup ranges
+    # Retries only on idempotent reads, waits and polls.
+    retried = [c for c in calls if c.retries]
+    assert {c.script for c in retried} == {dram_guard._READ, dram_guard._METRICS, dram_guard._WAIT_SEED}
+    # Deadline budget: worst-case wait added by retries stays inside the twin's time_limit of 4200 s (01:10:00).
+    added = sum(c.retries for c in retried) * dram_guard._EXEC_SECONDS
+    assert (len(retried), added) == (8, 1920.0)
+    # All execs timing out on every attempt, plus the 180 s warmup skipped here: 14 x 120 + 180 + 1920 = 3780 s.
+    assert len(calls) * dram_guard._EXEC_SECONDS + 180 + added == 3780 < 4200
+
+
+def test_replay_without_a_guard_hint_records_missing(monkeypatch, tmp_path):
+    lines = (_REPLAY / "router.txt").read_text().splitlines()
+    router = "\n".join(line for line in lines if "Guard cache owner selected" not in line)
+
+    _, claims = _replay(monkeypatch, tmp_path, router=router)
+
+    assert {name: c["status"] for name, c in claims.items()} == dict.fromkeys(
+        ("cache survived", "Guard served", "consumer reused", "latency improved"), "MISSING"
+    )
+    assert "Guard owner selection for the warm read" in claims["Guard served"]["detail"]
+    assert claims["consumer reused"]["detail"] == "requires Guard served"
+
+
+def test_dgd_safeguards_version_stays_2():
+    # The driver step adds no create-time safeguard; approvals stamped 2 stay valid.
+    assert dgd_runs.DGD_SAFEGUARDS_VERSION == 2

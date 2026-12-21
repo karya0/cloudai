@@ -42,6 +42,7 @@ def test_deadline_and_cancellation(tmp_path: Path) -> None:
     )
     assert ctx.timeout(2) == 2
     assert ctx.request_timeout(2) == (1, 1)
+    assert replace(ctx, deadline=time.monotonic() + 300).request_timeout() == (60, 60)
     assert 0 < ctx.timeout(20) <= 10
     with pytest.raises(TimeoutError):
         replace(ctx, deadline=time.monotonic() - 1).timeout()

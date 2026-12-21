@@ -56,6 +56,6 @@ class DriverContext:
             raise TimeoutError("Dynamo experiment driver exceeded time_limit")
         return min(max_seconds, remaining)
 
-    def request_timeout(self, max_seconds: float = 30.0) -> tuple[float, float]:
-        """Return the connect and read timeout pair for a Python Kubernetes API call."""
+    def request_timeout(self, max_seconds: float = 120.0) -> tuple[float, float]:
+        """Return the connect and read timeout pair (60/60 s by default) for a Python Kubernetes API call."""
         return kubernetes_request_timeout(self.timeout(max_seconds))

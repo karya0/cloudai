@@ -1,0 +1,3 @@
+2026-12-21T15:11:00.132695017Z DEBUG:kvcr.hints.dispatcher:KV hint result; action_id=a1 action_type=kv.prefetch status=COMPLETED reason=None failures=None request_id=None message_id=31a24ecb-812e-46d9-8a6a-480777ac7e44
+2026-12-21T15:16:19.690647723Z DEBUG:kvcr.runtime.core:KVCR_EVENT source_transfer_requested op=588221500886495 source_op=1 target=KVCR-4fd21264-147f-437a-9267-2207bd2b32dc blocks=4 bytes=unvalidated
+2026-12-21T15:16:19.692237297Z DEBUG:kvcr.runtime.core:KVCR_EVENT source_transfer_completed op=588221500886495 source_op=1 target=KVCR-4fd21264-147f-437a-9267-2207bd2b32dc blocks=4 bytes=29360128 result=success source_incarnation=eacdc8a3335149688d2ac1b9b7b4a176 unserved=-

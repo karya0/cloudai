@@ -15,7 +15,13 @@
 # limitations under the License.
 
 
-"""Seed a stable standalone DRAM Guard from one worker and probe it without deleting the worker."""
+"""
+Seed a standalone DRAM Guard from one worker, empty the worker's own copies, then read from the Guard.
+
+The clear-and-invalidate step follows dram-guard ruling C: one Worker, Dynamo's clear_kv_blocks plus a KVCR
+kv.invalidate hint for the seeded native hashes, each sent once, then a read served from the Guard. The four claims
+are scored from this run's own artifacts; a claim the evidence does not prove is recorded MISSING.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +36,9 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .pods import list_pods, object_dict, wait_for_pod
+from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
+
+from .pods import GRAPH_LABEL, list_pods, object_dict, wait_for_pod
 
 if TYPE_CHECKING:
     from .base import DriverContext
@@ -50,12 +58,14 @@ class DriverArgs(BaseModel):
 
 
 _OWNER = r"[0-9a-f]{32}:[0-9a-f]{32}/[0-9a-f]{16}/[0-9a-f]{32}"
-_MISSING = {
-    "cache_survived": "missing continuous residency proof",
-    "guard_served": "missing request, transfer and key joins",
-    "consumer_reused": "missing Guard delivery and vLLM load join",
-    "latency_improved": "missing controlled latency comparison",
-}
+# Per-attempt deadline of one kubectl exec. Only idempotent reads, waits and status polls pass retries; sends
+# (seed, capture, inference requests, clear_kv_blocks, kv.invalidate) never do.
+_EXEC_SECONDS = 120.0
+_READ_RETRIES = 2  # 8 retried steps x 2 x 120 s = 1920 s; with 14 x 120 + 180 s first attempts, 3780 s < 4200 s
+_INVALIDATE_POLL_SECONDS = 30.0
+_DYN_NAMESPACE_LABEL = "nvidia.com/dynamo-namespace"
+_WORKER_HASH_LABEL = "nvidia.com/dynamo-worker-hash"
+_GUARD_PRODUCER = "guard-kv-producer"
 
 
 @dataclass(frozen=True)
@@ -400,7 +410,8 @@ if suffix:
 @dynamo_worker()
 async def run(runtime):
     client = await runtime.endpoint(data["endpoint"]).client()
-    await asyncio.wait_for(client.wait_for_instances(), timeout=15)
+    # SIGALRM fires at limit; leave the direct call the other half.
+    await asyncio.wait_for(client.wait_for_instances(), timeout=float(limit) / 2)
     worker = data["worker_id"]
     if worker not in client.instance_ids():
         sys.exit("producer is absent from discovery")
@@ -454,37 +465,51 @@ def _exec(
     script: str,
     data: dict,
     artifact: str,
-    seconds: float = 45,
+    seconds: float = _EXEC_SECONDS,
+    retries: int = 0,
 ) -> str:
-    _same(ctx, component, stamp)
-    timeout = ctx.timeout(seconds)
-    if timeout <= 2:
-        raise TimeoutError(f"Insufficient time for {artifact}.")
-    command = ["kubectl", "--context", ctx.kube_context]
-    if ctx.kube_config_path:
-        command += ["--kubeconfig", str(ctx.kube_config_path)]
-    command += [
-        "--namespace",
-        ctx.namespace,
-        "exec",
-        stamp["name"],
-        "--container",
-        container,
-        "--",
-        "python3",
-        "-c",
-        _EXEC + script,
-        stamp["uid"],
-        str(timeout - 1),
-        json.dumps(data),
-    ]
-    # Preserve partial output from a failed or interrupted capture.
-    with (ctx.output_dir / artifact).open("x") as stdout, (ctx.output_dir / f"{artifact}.stderr").open("x") as stderr:
-        result = subprocess.run(command, stdout=stdout, stderr=stderr, timeout=timeout, check=False)
-    _same(ctx, component, stamp)
-    if result.returncode:
-        raise RuntimeError(f"DRAM Guard call failed ({result.returncode}); see {artifact}.stderr.")
-    return (ctx.output_dir / artifact).read_text()
+    """Run one in-pod script. Pass retries only for an idempotent read, wait or status poll, never for a send."""
+    output, errors = ctx.output_dir / artifact, ctx.output_dir / f"{artifact}.stderr"
+    for attempt in range(retries + 1):
+        _same(ctx, component, stamp)
+        timeout = ctx.timeout(seconds)
+        if timeout <= 2:
+            raise TimeoutError(f"Insufficient time for {artifact}.")
+        command = ["kubectl", "--context", ctx.kube_context]
+        if ctx.kube_config_path:
+            command += ["--kubeconfig", str(ctx.kube_config_path)]
+        command += [
+            "--namespace",
+            ctx.namespace,
+            "exec",
+            stamp["name"],
+            "--container",
+            container,
+            "--",
+            "python3",
+            "-c",
+            _EXEC + script,
+            stamp["uid"],
+            str(timeout - 1),
+            json.dumps(data),
+        ]
+        # Preserve partial output from a failed or interrupted capture.
+        with output.open("x") as stdout, errors.open("x") as stderr:
+            try:
+                code = subprocess.run(command, stdout=stdout, stderr=stderr, timeout=timeout, check=False).returncode
+            except subprocess.TimeoutExpired:
+                if attempt == retries:
+                    raise
+                code = None
+        _same(ctx, component, stamp)
+        if code == 0:
+            return output.read_text()
+        if attempt == retries:
+            raise RuntimeError(f"DRAM Guard call failed ({code}); see {artifact}.stderr.")
+        # Keep each failed attempt beside the final one.
+        output.rename(ctx.output_dir / f"{artifact}.attempt{attempt + 1}")
+        errors.rename(ctx.output_dir / f"{artifact}.attempt{attempt + 1}.stderr")
+    raise AssertionError("unreachable")
 
 
 def _request(args: DriverArgs, tokens: list[int]) -> dict:
@@ -634,7 +659,7 @@ def _seed(
 ) -> None:
     victim = args.worker_component
     message_id = f"{ctx.run_id}-guard-seed"
-    guard_endpoint = f"tcp://{_address(frontend['ip'])}:23380"
+    guard_endpoint = _guard_endpoint(frontend)
     envelope = {
         "model": args.model,
         "token_ids": tokens,
@@ -677,13 +702,18 @@ def _seed(
         _WAIT_SEED,
         {"path": _COPY_FEED, "endpoint": guard_endpoint, "hashes": hashes},
         "confirmed-copies-seed.json",
+        retries=_READ_RETRIES,
     )
     _seed_ack(feed, guard_endpoint, hashes)
 
 
-def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> None:
+def _guard_endpoint(frontend: dict) -> str:
+    return f"tcp://{_address(frontend['ip'])}:23380"
+
+
+def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> str:
     # The v2 copy feed is mounted in kvcr-service (its writer) and guard-kv-producer, not in main.
-    _exec(
+    feed = _exec(
         ctx,
         frontend,
         args.frontend_component,
@@ -691,9 +721,11 @@ def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> No
         _READ,
         {"path": _COPY_FEED},
         f"confirmed-copies-{stage}.json",
+        retries=_READ_RETRIES,
     )
     _log_to(ctx, frontend, args.frontend_component, "main", f"router-{stage}.log")
     _log_to(ctx, frontend, args.frontend_component, "kvcr-service", f"guard-{stage}.log")
+    return feed
 
 
 def _log_to(ctx: DriverContext, stamp: dict, component: str, container: str, artifact: str) -> None:
@@ -709,7 +741,9 @@ def _probe(
     prompt: list[int],
 ) -> float:
     data = {"host": worker["ip"], "port": args.metrics_port}
-    _exec(ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-before.prom")
+    _exec(
+        ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-before.prom", retries=_READ_RETRIES
+    )
     request = _request(args, prompt)
     _save(ctx, f"{stage}-request.json", request)
     _same(ctx, args.frontend_component, frontend)
@@ -723,16 +757,451 @@ def _probe(
         f"{stage}-response.json",
     )
     _same(ctx, args.frontend_component, frontend)
-    _exec(ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-after.prom")
+    _exec(
+        ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-after.prom", retries=_READ_RETRIES
+    )
     _log_to(ctx, worker, args.worker_component, "main", f"{stage}-consumer.log")
     return float(json.loads(raw)["elapsed_ms"])
 
 
+# One direct dispatch to the run's singleton Worker, sent once (r24 clear/invalidate operator, ruling C).
+_DISPATCH = """
+import asyncio
+from dynamo.runtime import dynamo_worker
+
+suffix = os.environ.get("DYN_NAMESPACE_WORKER_SUFFIX")
+if suffix:
+    os.environ["DYN_NAMESPACE"] += "-" + suffix
+
+@dynamo_worker()
+async def run(runtime):
+    client = await runtime.endpoint(data["endpoint"]).client()
+    await asyncio.wait_for(client.wait_for_instances(), timeout=float(limit) / 2)
+    target = data["worker_id"]
+    if set(client.instance_ids()) != {target}:
+        sys.exit("endpoint discovery differs from the run's singleton Worker")
+    replies = []
+    async for response in await client.direct(data["payload"], target):
+        result = response.data()
+        print(json.dumps(result), flush=True)
+        if isinstance(result, dict) and str(result.get("finish_reason", "")).startswith("error"):
+            sys.exit("Worker rejected the dispatch")
+        replies.append(result)
+    if not replies:
+        sys.exit("Worker returned no reply")
+    if data["mode"] == "clear" and (
+        len(replies) != 1 or not isinstance(replies[0], dict) or replies[0].get("status") != "success"
+    ):
+        sys.exit("clear_kv_blocks did not return exactly one success")
+    print(json.dumps({"mode": data["mode"], "target": target, "reply_count": len(replies)}), flush=True)
+
+asyncio.run(run())
+"""
+
+
+def _fence(ctx: DriverContext, args: DriverArgs, worker: dict, producer: _Producer) -> dict:
+    """Tie every clear and invalidate target to this run's recorded DGD UID, name, namespace and its own Worker."""
+    # _same walks the Pod's owner chain to a DGD whose UID, name, namespace and run ID equal the recorded ones.
+    pod = _same(ctx, args.worker_component, worker)
+    meta = pod.metadata
+    labels = meta.labels or {}
+    base = labels.get(_DYN_NAMESPACE_LABEL)
+    suffix = labels.get(_WORKER_HASH_LABEL)
+    runtime_namespace = f"{base}-{suffix}" if suffix else base
+    if (
+        meta.uid != worker["uid"]
+        or meta.name != worker["name"]
+        or meta.namespace != ctx.namespace
+        or labels.get(GRAPH_LABEL) != ctx.name
+        or labels.get(RUN_ID_LABEL) != ctx.run_id
+        or base != f"{ctx.namespace}-{ctx.name}"
+        or producer.namespace != runtime_namespace
+    ):
+        raise RuntimeError("Clear and invalidate target is not this run's own DGD Worker; refusing to send.")
+    return {
+        "dgd": {"name": ctx.name, "uid": ctx.uid, "namespace": ctx.namespace, "run_id": ctx.run_id},
+        "worker_pod": {"name": meta.name, "uid": meta.uid},
+        "worker_id": producer.worker_id,
+        "runtime_namespace": runtime_namespace,
+    }
+
+
+def _invalidate_result(log: str, message_id: str) -> str | None:
+    """Return the Worker's kv.invalidate result line, None while absent; raise unless COMPLETED and unprotected."""
+    lines = [line for line in _ANSI.sub("", log).splitlines() if "KV hint result; " in line]
+    rows = [(line, _fields(line, "KV hint result; ")) for line in lines]
+    matches = [(line, r) for line, r in rows if r.get("message_id") == message_id]
+    if not matches:
+        return None
+    line, row = _only(matches, "kv.invalidate result")
+    if (
+        row.get("action_type") != "kv.invalidate"
+        or row.get("status") != "COMPLETED"
+        or row.get("failures") != "None"
+        or "protected" in line.lower()
+    ):
+        raise RuntimeError("kv.invalidate did not complete cleanly on the Worker.")
+    return line
+
+
+def _clear_and_invalidate(
+    ctx: DriverContext,
+    args: DriverArgs,
+    frontend: dict,
+    worker: dict,
+    producer: _Producer,
+    hashes: list[int],
+    carrier: list[int],
+) -> None:
+    """Empty the Worker's own copies of the seeded blocks; each dispatch is sent once and never replayed."""
+    scope = _fence(ctx, args, worker, producer)
+    _save(ctx, "clear-scope.json", scope)
+    component, target = args.worker_component, producer.worker_id
+    endpoint = scope["runtime_namespace"] + ".backend."
+    clear = _exec(
+        ctx,
+        worker,
+        component,
+        "seed-client",
+        _DISPATCH,
+        {"endpoint": endpoint + "clear_kv_blocks", "worker_id": target, "mode": "clear", "payload": {}},
+        "clear-result.jsonl",
+    )
+    lines = clear.splitlines()
+    if (
+        len(lines) < 2
+        or json.loads(lines[-2]).get("status") != "success"
+        or json.loads(lines[1]) != {"mode": "clear", "target": target, "reply_count": 1}
+    ):
+        raise RuntimeError("clear_kv_blocks did not return exactly one success from the run's Worker.")
+    message_id = f"{ctx.run_id}-guard-invalidate"
+    envelope = {
+        "model": args.model,
+        "token_ids": carrier,
+        "stop_conditions": {"max_tokens": 1},
+        "sampling_options": {"temperature": 0},
+        "output_options": {},
+        "kv_hint": {
+            "protocol_version": "1.0",
+            "message_id": message_id,
+            "actions": [
+                {
+                    "action_id": "a1",
+                    "action_type": "kv.invalidate",
+                    "action_version": "1.0",
+                    "payload": {"block_hashes": hashes},
+                }
+            ],
+        },
+    }
+    _save(ctx, "invalidate-envelope.json", envelope)
+    reply = _exec(
+        ctx,
+        worker,
+        component,
+        "seed-client",
+        _DISPATCH,
+        {"endpoint": endpoint + "generate", "worker_id": target, "mode": "invalidate", "payload": envelope},
+        "invalidate-result.jsonl",
+    )
+    if json.loads(reply.splitlines()[-1]) != {"mode": "invalidate", "target": target, "reply_count": 1}:
+        raise RuntimeError("kv.invalidate carrier reply does not identify the run's Worker.")
+    # Status poll only: read the Worker log until the hint result appears. Nothing is resent.
+    stop = time.monotonic() + _INVALIDATE_POLL_SECONDS
+    while True:
+        log = _log(ctx, worker, component, "main")
+        result = _invalidate_result(log, message_id)
+        if result is not None or time.monotonic() >= stop:
+            break
+        time.sleep(ctx.timeout(1))
+    _save(ctx, "invalidate-worker.log", log)
+    if result is None:
+        raise RuntimeError("kv.invalidate result never appeared in the Worker log.")
+    _save(ctx, "invalidate-status.txt", result + "\n")
+    # The Guard must still list every seeded block after the Worker was emptied.
+    _seed_ack(_cut(ctx, args, frontend, "cleared"), _guard_endpoint(frontend), hashes)
+
+
+def _guard_producer(ctx: DriverContext, args: DriverArgs, frontend: dict, worker: dict, producer: _Producer) -> dict:
+    """Stamp the Frontend's guard-kv-producer and require that it publishes for this run's Worker."""
+    log = _log(ctx, frontend, args.frontend_component, _GUARD_PRODUCER)
+    marker = "KVCR Guard producer scope: "
+    scope = json.loads(_only([line.split(marker, 1)[1] for line in log.splitlines() if marker in line], marker.strip()))
+    if (
+        scope.get("worker_uid") != worker["uid"]
+        or scope.get("kv_state_endpoint") != f"{producer.namespace}/backend/generate"
+    ):
+        raise RuntimeError("guard-kv-producer publishes for another Worker.")
+    identity = {
+        "pod": frontend["name"],
+        "pod_uid": frontend["uid"],
+        "container": _GUARD_PRODUCER,
+        "container_id": frontend["containers"][_GUARD_PRODUCER],
+        "scope": scope,
+    }
+    _save(ctx, "guard-kv-producer.log", log)
+    _save(ctx, "guard-kv-producer.json", identity)
+    return identity
+
+
+# Log-record parsing adapted from kvcrbench guard_proof.records (no kvcrbench dependency).
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_FIELD = re.compile(r'(?<![\w.-])([\w.]+)=(?:"([^"\n]*)"|(\[[^\]\n]*\]|[^\s,"]+))')
+
+
+def _fields(line: str, marker: str) -> dict[str, str]:
+    return {key: quoted or bare for key, quoted, bare in _FIELD.findall(line.split(marker, 1)[1])}
+
+
+def _records(ctx: DriverContext, artifact: str, marker: str) -> list[dict[str, str]]:
+    text = _ANSI.sub("", (ctx.output_dir / artifact).read_text())
+    return [_fields(line, marker) for line in text.splitlines() if marker in line]
+
+
+def _require(condition: bool, explanation: str) -> None:
+    if not condition:
+        raise ValueError(explanation)
+
+
+def _one(rows: list[dict[str, str]], what: str) -> dict[str, str]:
+    _require(len(rows) == 1, f"expected one {what}, found {len(rows)}")
+    return rows[0]
+
+
+def _route(ctx: DriverContext, stage: str, worker_id: int) -> str:
+    route = _one(
+        [
+            r
+            for r in _records(ctx, "router-after.log", "route request completed ")
+            if r.get("x_request_id") == f"{ctx.run_id}-{stage}"
+        ],
+        f"{stage} route",
+    )
+    _require(
+        route.get("request.outcome") == "success" and route.get("worker_id") == str(worker_id),
+        f"{stage} route did not succeed on the run's Worker",
+    )
+    return route["request_id"]
+
+
+def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation: str, hashes: list[int]) -> dict:
+    """Join the warm read: router Guard selection, Worker fetch and delivery, Guard source completion (r24 score.py)."""
+    warm, cold = _route(ctx, "warm", worker_id), _route(ctx, "cold", worker_id)
+    marker = "Guard cache owner selected for kv.fetch "
+    selected = [r for r in _records(ctx, "router-after.log", marker) if r.get("request_id") in (warm, cold)]
+    owner = _one([r for r in selected if r["request_id"] == warm], "Guard owner selection for the warm read")
+    _require(len(selected) == 1, "Guard owner selected for the cold control")
+    _require(
+        owner.get("source_control_endpoint") == endpoint
+        # v2 router hint metadata may omit the incarnation; when present it must be this Guard's.
+        and owner.get("source_incarnation", incarnation) == incarnation
+        and owner.get("target_worker") == str(worker_id)
+        and sorted(json.loads(owner.get("block_hashes", "[]"))) == sorted(hashes),
+        "Guard owner selection does not name this Guard, incarnation, Worker and the seeded hashes",
+    )
+    own = re.compile(re.escape(warm) + r"(?:-[0-9a-fA-F]{8})?")
+    hint = _one(
+        [
+            r
+            for r in _records(ctx, "warm-consumer.log", "KVCR_EVENT remote_hint_admitted ")
+            if own.fullmatch(r.get("request_id", ""))
+        ],
+        "Worker kv.fetch admission",
+    )
+    rid = hint["request_id"]
+    _require(
+        hint.get("source") == endpoint
+        and hint.get("source_incarnation") == incarnation
+        and sorted(json.loads(hint.get("block_hashes", "[]"))) == sorted(hashes),
+        "Worker hint admission does not match the Guard binding",
+    )
+    accepted = _one(
+        [
+            r
+            for r in _records(ctx, "warm-consumer.log", "KV hint result; ")
+            if r.get("request_id") == rid and r.get("action_type") == "kv.fetch"
+        ],
+        "kv.fetch result",
+    )
+    _require(
+        accepted.get("status") == "ACCEPTED" and accepted.get("message_id") == hint.get("message_id"),
+        "kv.fetch not accepted",
+    )
+    transfer = _one(
+        [
+            r
+            for r in _records(ctx, "warm-consumer.log", "KVCR_EVENT target_transfer_completed ")
+            if r.get("request_id") == rid and r.get("scope") == "remote_deliver"
+        ],
+        "remote_deliver completion",
+    )
+    op, blocks = transfer.get("op", ""), str(len(hashes))
+    _require(
+        op.isdecimal()
+        and int(op) > 0
+        and transfer.get("source") == endpoint
+        and transfer.get("result") == "success"
+        and transfer.get("requested") == transfer.get("blocks") == blocks
+        and transfer.get("unserved") == "-"
+        and transfer.get("bytes", "").isdecimal()
+        and int(transfer["bytes"]) > 0,
+        "remote_deliver did not move every seeded block from this Guard",
+    )
+    keys = _one(
+        [
+            r
+            for r in _records(ctx, "warm-consumer.log", "KVCR_EVENT remote_deliver_keys ")
+            if r.get("request_id") == rid and r.get("op") == op
+        ],
+        "remote_deliver key row",
+    )
+    _require(
+        keys.get("source") == endpoint
+        and keys.get("source_incarnation") == incarnation
+        and len(set(keys.get("block_keys", "").split(":"))) == len(hashes),
+        "remote_deliver keys do not match the Guard binding",
+    )
+    source = _one(
+        [
+            r
+            for r in _records(ctx, "guard-after.log", "KVCR_EVENT source_transfer_completed ")
+            if r.get("op") == op
+            and r.get("target") == keys.get("target")
+            and r.get("source_incarnation") == incarnation
+        ],
+        "Guard source completion",
+    )
+    _require(
+        source.get("blocks") == blocks
+        and source.get("result") == "success"
+        and source.get("bytes") == transfer["bytes"],
+        "Guard and Worker disagree on the delivered blocks or bytes",
+    )
+    return {
+        "request_id": rid,
+        "op": op,
+        "bytes": int(transfer["bytes"]),
+        "target": keys["target"],
+        "keys": keys["block_keys"],
+    }
+
+
+def _counter(ctx: DriverContext, artifact: str, name: str) -> tuple[str, int]:
+    rows = re.findall(rf"^vllm:{name}_total(\{{[^\n]*\}})\s+(\S+)$", (ctx.output_dir / artifact).read_text(), re.M)
+    _require(len(rows) == 1, f"expected one {name} series in {artifact}")
+    value = float(rows[0][1])
+    _require(value >= 0 and value.is_integer(), f"invalid {name} counter in {artifact}")
+    return rows[0][0], int(value)
+
+
+def _deltas(ctx: DriverContext, stage: str) -> dict[str, int]:
+    result = {}
+    for name in (
+        "prefix_cache_queries",
+        "prefix_cache_hits",
+        "external_prefix_cache_queries",
+        "external_prefix_cache_hits",
+    ):
+        (labels, before), (after_labels, after) = (
+            _counter(ctx, f"{stage}-{edge}.prom", name) for edge in ("before", "after")
+        )
+        _require(labels == after_labels and after >= before, f"{name} series changed during the {stage} probe")
+        result[name] = after - before
+    return result
+
+
+def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size: int, prompt: int) -> dict:
+    """Join vLLM's external load to the Guard delivery with zero local hits (r24 ruling, plan line 14)."""
+    warm, cold = _deltas(ctx, "warm"), _deltas(ctx, "cold")
+    _require(
+        warm
+        == {
+            "prefix_cache_queries": prompt,
+            "prefix_cache_hits": 0,
+            "external_prefix_cache_queries": prompt,
+            "external_prefix_cache_hits": len(hashes) * size,
+        },
+        "warm read was not one request loading every seeded block externally with zero local hits",
+    )
+    _require(cold["external_prefix_cache_hits"] == 0 and cold["prefix_cache_hits"] == 0, "cold control was not cold")
+    loads = [
+        r
+        for r in _records(ctx, "warm-consumer.log", "KVCR load completed ")
+        if r.get("request_id") == delivery["request_id"] and r.get("op") == delivery["op"]
+    ]
+    if loads:
+        loaded = set(_one(loads, "vLLM load").get("block_keys", "").split(":"))
+        _require(loaded == set(delivery["keys"].split(":")), "vLLM load names other keys")
+    return {"warm": warm, "cold": cold, "vllm_load_line": "present" if loads else "absent (counters ruling, r24)"}
+
+
+def _claims(
+    ctx: DriverContext,
+    args: DriverArgs,
+    worker_id: int,
+    endpoint: str,
+    hashes: list[int],
+    prompt: int,
+    elapsed: dict[str, float],
+) -> list[dict]:
+    """Score the four claims from this run's artifacts. Only PROVEN or MISSING; nothing is inferred."""
+
+    def claim(name: str, evidence: list[str], check) -> dict:
+        try:
+            return {"claim": name, "status": "PROVEN", "evidence": evidence, "detail": check()}
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            return {"claim": name, "status": "MISSING", "evidence": evidence, "detail": str(error)}
+
+    cuts = [f"confirmed-copies-{stage}.json" for stage in ("seed", "before", "cleared", "after")]
+    # The seed cut was validated by _seed_ack before anything else ran.
+    incarnation = json.loads((ctx.output_dir / cuts[0]).read_text())["guard_incarnation"]
+    try:
+        feeds = [json.loads((ctx.output_dir / cut).read_text()) for cut in cuts]
+        retained = all(
+            f["guard_incarnation"] == incarnation and sorted(f["complete_native_ids"]) == sorted(hashes) for f in feeds
+        )
+    except (ValueError, KeyError, TypeError, OSError):
+        retained = False
+    survived = {
+        "claim": "cache survived",
+        "status": "MISSING",
+        "evidence": cuts,
+        "detail": "ruling C: no server is lost in this run, so loss survival is not tested; the Guard copy feed "
+        + ("listed" if retained else "did not list")
+        + " every seeded block under one incarnation at seed, before, cleared and after",
+    }
+    logs = ["router-after.log", "warm-consumer.log", "guard-after.log"]
+    delivery: dict = {}
+
+    def served() -> dict:
+        delivery.update(_guard_served(ctx, worker_id, endpoint, incarnation, hashes))
+        return delivery
+
+    guard = claim("Guard served", logs, served)
+    prom = [f"{stage}-{edge}.prom" for stage in ("warm", "cold") for edge in ("before", "after")]
+    if guard["status"] == "PROVEN":
+        reused = claim(
+            "consumer reused",
+            [*prom, "warm-consumer.log"],
+            lambda: _consumer_reused(ctx, delivery, hashes, args.block_size, prompt),
+        )
+    else:
+        reused = {"claim": "consumer reused", "status": "MISSING", "evidence": prom, "detail": "requires Guard served"}
+    latency = {
+        "claim": "latency improved",
+        "status": "MISSING",
+        "evidence": ["warm-response.json", "cold-response.json"],
+        "detail": f"one Guard-served read and one cold control (HTTP elapsed ms {elapsed}); a latency claim needs "
+        "P50/P90 across repeated seed-clear-read cycles",
+    }
+    return [survived, guard, reused, latency]
+
+
 def run(ctx: DriverContext, args: DriverArgs) -> None:
-    """Warm and seed one worker, then archive two isolated probes against the same worker."""
+    """Seed one worker, empty its own copies, read from the Guard, run a cold control and score the four claims."""
     if args.frontend_component.casefold() == args.worker_component.casefold():
         raise ValueError("Frontend and worker must be distinct DGD components.")
-    control_names = ("main", "kvcr-service")
+    control_names = ("main", "kvcr-service", _GUARD_PRODUCER)
     worker_names = ("main", "kv-state-agent", "seed-client")
     frontend = _wait_containers(ctx, args.frontend_component, control_names)
     worker = _stamp(wait_for_pod(ctx, args.worker_component), worker_names)
@@ -742,12 +1211,15 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
     if _stamp(wait_for_pod(ctx, args.frontend_component), control_names) != frontend:
         raise RuntimeError("Frontend or Guard changed before it became ready.")
     _same(ctx, args.worker_component, worker)
+    _guard_producer(ctx, args, frontend, worker, producer)
 
     size = args.block_size
     count = 4 * size + 1
     measured = list(range(1000, 1000 + count))
     primer = list(range(2000, 2000 + count))
     cold = list(range(3000, 3000 + count))
+    # The invalidate carrier must share no block with measured, primer, cold or warmup (4000..).
+    carrier = list(range(5000, 5000 + count))
     frontend_http = {"host": frontend["ip"], "port": args.frontend_port}
     if args.warmup_requests:
         _exec(
@@ -784,19 +1256,24 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
     _seed(ctx, args, frontend, worker, producer, measured, hashes)
     _cut(ctx, args, frontend, "before")
 
-    # v2 keeps the Worker: no Pod deletion. Both Pods must be unchanged before the probes.
+    # v2 keeps the Worker: no Pod deletion. Both Pods must be unchanged before the clear and the probes.
     _same(ctx, args.worker_component, worker)
     _same(ctx, args.frontend_component, frontend)
+    _clear_and_invalidate(ctx, args, frontend, worker, producer, hashes, carrier)
     warm_ms = _probe(ctx, args, frontend, worker, "warm", measured)
     cold_ms = _probe(ctx, args, frontend, worker, "cold", cold)
     _cut(ctx, args, frontend, "after")
+    elapsed = {"warm": warm_ms, "cold": cold_ms}
+    claims = _claims(ctx, args, producer.worker_id, _guard_endpoint(frontend), hashes, count, elapsed)
+    _save(ctx, "four-claims.json", claims)
     _save(
         ctx,
         "dram-guard-result.json",
         {
             "workflow": "completed",
             "seeded_blocks": len(hashes),
-            "http_elapsed_ms": {"warm": warm_ms, "cold": cold_ms},
-            "claims": _MISSING,
+            "http_elapsed_ms": elapsed,
+            "guard_kv_producer": "guard-kv-producer.json",
+            "claims": "four-claims.json",
         },
     )
