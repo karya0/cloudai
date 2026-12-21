@@ -251,7 +251,9 @@ def test_run_requires_the_one_worker_pod_through_the_real_selector(monkeypatch, 
     reached = []
 
     def producer(ctx, args, stamp, phase):
-        pod = real_same(ctx, args.worker_component, real_stamp(_graph_pod("a", "a-uid"), ()))
+        with monkeypatch.context() as m:
+            m.setattr(dram_guard, "_stamp", real_stamp)  # _same must compare real stamps, not the identity patch
+            pod = real_same(ctx, args.worker_component, real_stamp(_graph_pod("a", "a-uid"), ()))
         dram_guard._require_slot_zero(args.worker_component, pod, _SLOT_ZERO)
         reached.append(pod.metadata.uid)
         return dram_guard._Producer("tcp://192.0.2.2:23280", "inc", "owner", 1, 2, "dynamo", "tcp://x", "t", "digest")
