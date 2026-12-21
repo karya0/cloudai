@@ -85,8 +85,6 @@ def test_seed_ack_requires_live_inventory_and_matching_message():
         dram_guard._seed_ack(_jsonl(store, ack, {**store, "removed": True}), "seed", [42])
 
 
-
-
 def _ctx(tmp_path, core_v1=None):
     return DriverContext(
         name="graph",
