@@ -376,7 +376,7 @@ class TestReaper:
         custom.get_namespaced_custom_object.assert_not_called()
 
     def test_unverified_removal_stays_open(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.DRIVER_CLEANUP_TIMEOUT", 0.05)
+        monkeypatch.setattr(dgd_runs, "DRIVER_CLEANUP_TIMEOUT", 0.05)
         custom, core = fake_clients([live()] * 200)
         unresolved, rec = self.reap(record(tmp_path / "out", T0), (custom, core), tmp_path / "index.jsonl")
         assert len(unresolved) == 1 and rec["status"] == "open"
@@ -677,6 +677,8 @@ class TestDeadlineReap:
     @pytest.mark.parametrize(
         "extra",
         [
+            ["--mark-done", ""],
+            ["--mark-done", " "],
             ["--uid", ""],
             ["--uid", " "],
             ["--uid", UID, "--not-before", ""],
@@ -702,6 +704,21 @@ class TestDeadlineReap:
         args = ["reap-dgds", "--log-file", str(blocker / "r.log"), "--index", str(tmp_path / "i.jsonl")]
         result = CliRunner().invoke(main, args)
         assert result.exit_code == 2 and "not writable" in result.output
+
+    def test_mark_done_with_empty_uid_and_uid_is_exclusive(self, tmp_path: Path) -> None:
+        args = ["reap-dgds", "--index", str(tmp_path / "i.jsonl"), "--mark-done", "", "--uid", UID]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2 and "must not be empty" in result.output
+
+    def test_log_file_must_not_be_the_index(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        before = index.read_text()
+        for alias in (index, tmp_path / "sub" / ".." / "index.jsonl"):
+            args = ["reap-dgds", "--index", str(index), "--log-file", str(alias)]
+            result = CliRunner().invoke(main, args)
+            assert result.exit_code == 2 and "must not be the --index" in result.output
+        assert index.read_text() == before
 
     @pytest.mark.parametrize("force", [True, False])
     def test_removal_wait_is_doubled_for_now_and_deadline(self, tmp_path: Path, force: bool) -> None:

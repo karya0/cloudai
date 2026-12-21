@@ -18,6 +18,7 @@ import argparse
 import datetime
 import logging
 import logging.config
+import os
 import signal
 import types
 from pathlib import Path
@@ -202,6 +203,11 @@ single_sbatch_opt = click.option(
 @click.version_option(prog_name="CloudAI")
 def main(log_file, log_level):
     """CloudAI is a benchmark framework focused on grading Data Center scale AI systems."""
+    # The file handler is delayed (opened at the first record), so an unwritable path would lose the log silently.
+    # Checked without creating the file: a subcommand may reconfigure logging and never open this one.
+    path = Path(log_file).absolute()
+    if not os.access(path if path.exists() else path.parent, os.W_OK) or path.is_dir():
+        raise click.UsageError(f"--log-file {log_file} is not writable")
     setup_logging(log_file, log_level)
 
 
@@ -360,9 +366,11 @@ def _check_reap_args(
     kube_context: str | None,
     namespace: str | None,
     reap_log_file: Path | None,
+    index: Path | None = None,
 ) -> None:
     """Usage errors for reap-dgds, before anything is reaped: empty values, bad combinations, unwritable log file."""
     for flag, value in (
+        ("--mark-done", mark_done),
         ("--uid", uid),
         ("--not-before", not_before),
         ("--namespace", namespace),
@@ -371,13 +379,17 @@ def _check_reap_args(
     ):
         if value is not None and (not value.strip() or (flag == "--log-file" and value == ".")):
             raise click.UsageError(f"{flag} must not be empty")
-    if mark_done and uid is not None:
+    if mark_done is not None and uid is not None:
         raise click.UsageError("--mark-done and --uid are exclusive")
     if (not_before is not None or reap_now or kube_context is not None or namespace is not None) and uid is None:
         raise click.UsageError("--not-before, --now, --kube-context and --namespace need --uid")
     if not_before is not None and reap_now:
         raise click.UsageError("--now and --not-before are exclusive")
     if reap_log_file is not None:
+        from cloudai.systems.kubernetes import dgd_runs
+
+        if reap_log_file.resolve() == (index or dgd_runs.index_path()).resolve():
+            raise click.UsageError("--log-file must not be the --index file")
         try:
             reap_log_file.parent.mkdir(parents=True, exist_ok=True)
             reap_log_file.open("a").close()
@@ -436,10 +448,10 @@ def reap_dgds(
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
     from cloudai.systems.kubernetes import dgd_runs
 
-    _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file)
+    _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index)
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
-    if mark_done:
+    if mark_done is not None:
         try:
             logging.info(dgd_runs.close_record(mark_done, index))
         except Exception as exc:

@@ -1042,6 +1042,7 @@ class KubernetesSystem(System):
                 )
             self._wait_for_driver_cleanup(job)
         except Exception as exc:
+            self._log_cleanup_hint(job)
             raise DgdCleanupError(
                 f"Cleanup of DynamoGraphDeployment '{job.name}' (uid={uid}) in namespace '{self.default_namespace}' "
                 f"failed: {type(exc).__name__}: {exc}. The graph or its pods may still hold GPUs."
@@ -1049,6 +1050,20 @@ class KubernetesSystem(System):
         job.cleanup_verified = True
         self._genai_perf_completed = False
         self._mark_run_record_done(job)
+
+    @staticmethod
+    def _log_cleanup_hint(job: KubernetesJob) -> None:
+        """At ERROR, name CLEANUP.txt and the by-UID command that removes the graph by hand; never raises."""
+        from .dgd_runs import CLEANUP_FILE_NAME, RUN_RECORD_FILE_NAME, cleanup_command
+
+        out = job.test_run.output_path
+        try:
+            command = cleanup_command(json.loads((out / RUN_RECORD_FILE_NAME).read_text()))
+            logging.error(
+                f"Removal not verified; the graph may still hold GPUs. See {out / CLEANUP_FILE_NAME}: {command}"
+            )
+        except Exception:
+            logging.exception(f"Cannot build the cleanup command; see {out / CLEANUP_FILE_NAME} if it exists")
 
     @staticmethod
     def _mark_run_record_done(job: KubernetesJob) -> None:

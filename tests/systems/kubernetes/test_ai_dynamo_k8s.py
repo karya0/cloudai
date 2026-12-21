@@ -36,7 +36,12 @@ from cloudai.core import JobStatusResult, TestRun, TestScenario, TestScenarioPar
 from cloudai.handlers import _reap_owned_jobs, execute_experiment
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem, dgd_runs
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from cloudai.systems.kubernetes.kubernetes_system import CLEANUP_REQUEST_TIMEOUT, DGD_NAME_LABEL, DgdCleanupError
+from cloudai.systems.kubernetes.kubernetes_system import (
+    CLEANUP_REQUEST_TIMEOUT,
+    DGD_NAME_LABEL,
+    DRIVER_CLEANUP_TIMEOUT,
+    DgdCleanupError,
+)
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
 from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIDynamoK8sAIPerf
@@ -1243,6 +1248,32 @@ class TestCleanupRetry:
         assert "may still hold GPUs" in str(raised.value)
         mock_delete.assert_not_called()
         assert not owned_job.cleanup_verified
+
+    def test_failed_cleanup_logs_the_cleanup_file_and_command_at_error(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        out = owned_job.test_run.output_path
+        record = {"uid": UID, "kube_context": "ctx-a", "namespace": "test-namespace"}
+        (out / dgd_runs.RUN_RECORD_FILE_NAME).write_text(json.dumps(record))
+        with (
+            patch.object(
+                k8s_system.custom_objects_api, "get_namespaced_custom_object", side_effect=client.ApiException(403)
+            ),
+            caplog.at_level("INFO"),
+            pytest.raises(DgdCleanupError),
+        ):
+            k8s_system.delete_owned_dgd(owned_job)
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1
+        assert str(out / dgd_runs.CLEANUP_FILE_NAME) in errors[0] and dgd_runs.cleanup_command(record) in errors[0]
+
+    def test_in_process_removal_wait_is_the_doubled_budget_once(
+        self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
+    ) -> None:
+        with patch("cloudai.systems.kubernetes.kubernetes_system.wait_for_dgd_removal") as wait:
+            k8s_system._wait_for_driver_cleanup(owned_job)
+        wait.assert_called_once()
+        assert wait.call_args.kwargs["timeout"] == 2 * DRIVER_CLEANUP_TIMEOUT
 
     def test_non_transient_api_error_is_not_retried(
         self, k8s_system: KubernetesSystem, owned_job: KubernetesJob
