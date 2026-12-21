@@ -222,6 +222,63 @@ class TestDgdGpuCount:
             dgd_runs.check_gpu_budget([tmp_path], 60, spec_with(comp(1, None)))
 
 
+def dra_comp(name: str, replicas: int | None, *claims: str) -> dict:
+    c = comp(replicas, None)
+    c["name"] = name
+    c["podTemplate"]["spec"]["resourceClaims"] = [
+        {"name": n.split("-")[1], "resourceClaimTemplateName": n} for n in claims
+    ]
+    return c
+
+
+def rct(device_class: str, count: Any = 1, mode: str = "ExactCount") -> dict:
+    request = {"allocationMode": mode, "deviceClassName": device_class, "count": count}
+    return {"spec": {"spec": {"devices": {"requests": [{"name": "r", "exactly": request}]}}}}
+
+
+# Trimmed from experiments/cloudai-nscale-validation-b200-20261219-r2/{rdma/rev1,tcp-draft/rev3}/dgd.yaml: the claims
+# name ResourceClaimTemplates that live in the namespace (kvcr-gpu-1, kvcr-rdma-1), not in the DGD.
+TEMPLATES = {"kvcr-gpu-1": rct("gpu.nvidia.com"), "kvcr-rdma-1": rct("rdma.nscale.com")}
+RDMA_REV1 = spec_with(
+    {"name": "Frontend", "replicas": 1, "podTemplate": {"spec": {"containers": [{"name": "main"}]}}},
+    dra_comp("decode", 1, "kvcr-gpu-1", "kvcr-rdma-1"),
+    dra_comp("prefill", 1, "kvcr-gpu-1", "kvcr-rdma-1"),
+)
+TCP_REV3 = spec_with(
+    {"name": "Frontend", "replicas": 1, "podTemplate": {"spec": {"containers": [{"name": "main"}]}}},
+    dra_comp("decode", 1, "kvcr-gpu-1"),
+    dra_comp("prefill", 1, "kvcr-gpu-1"),
+)
+
+
+class TestDraGpuCount:
+    def test_real_dgds_count_gpu_claims_only(self) -> None:
+        assert dgd_runs.claim_template_names(RDMA_REV1) == {"kvcr-gpu-1", "kvcr-rdma-1"}
+        assert dgd_runs.dgd_gpu_count(RDMA_REV1, TEMPLATES) == 2
+        assert dgd_runs.dgd_gpu_count(TCP_REV3, TEMPLATES) == 2
+
+    def test_count_and_replicas_multiply(self) -> None:
+        spec = spec_with(dra_comp("d", 3, "kvcr-gpu-1"))
+        assert dgd_runs.dgd_gpu_count(spec, {"kvcr-gpu-1": rct("gpu.nvidia.com", 2)}) == 6
+
+    def test_unresolvable_claim_fails_closed_naming_it(self) -> None:
+        with pytest.raises(dgd_runs.GpuBudgetError, match="'gpu'"):
+            dgd_runs.dgd_gpu_count(TCP_REV3)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="'gpu'"):
+            dgd_runs.dgd_gpu_count(TCP_REV3, {})
+        with pytest.raises(dgd_runs.GpuBudgetError, match=r"'gpu'.*not countable"):
+            dgd_runs.dgd_gpu_count(TCP_REV3, {"kvcr-gpu-1": rct("gpu.nvidia.com", None, mode="All")})
+
+    def test_zero_replicas_count_as_one(self) -> None:
+        assert dgd_runs.dgd_gpu_count(spec_with(comp(0, "2"), comp(1, "1"))) == 3
+
+    def test_unreadable_template_refuses(self) -> None:
+        custom = Mock()
+        custom.get_namespaced_custom_object.side_effect = client.ApiException(status=403)
+        with pytest.raises(dgd_runs.GpuBudgetError, match="kvcr-gpu-1"):
+            dgd_runs.read_claim_templates(custom, "ns", {"kvcr-gpu-1"})
+
+
 class TestReaper:
     def reap(self, rec: dict, clients: tuple[Mock, Mock], index: Path) -> tuple[list[str], dict]:
         dgd_runs.save_record(rec, index)
@@ -323,6 +380,14 @@ class TestReaper:
         result = CliRunner().invoke(main, ["reap-dgds", "--index", str(index)])
         assert result.exit_code == 1
 
+    def test_status_less_line_does_not_shadow_an_open_record(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        good = record(tmp_path / "out", T0)
+        bad = {k: v for k, v in good.items() if k != "status"}
+        index.write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n")
+        records, errors = dgd_runs.read_index(index)
+        assert records[UID]["status"] == "open" and len(errors) == 1 and ":2:" in errors[0]
+
     def test_unreadable_index_is_reported(self, tmp_path: Path) -> None:
         index = tmp_path / "index.jsonl"
         index.mkdir()
@@ -398,17 +463,32 @@ class TestRunnerIntegration:
         k8s_system.kube_context = "test-context"
         return KubernetesRunner(mode="run", system=k8s_system, test_scenario=scenario, output_path=tmp_path / "sc")
 
-    def test_refuses_without_approval_before_writing(
+    def test_constructor_does_not_check_the_approval(
         self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
     ) -> None:
-        with pytest.raises(dgd_runs.GpuBudgetError, match=r"No gpu-approval\.json"):
-            self.make_runner(k8s_system, owned_scenario, tmp_path)
-        assert not (tmp_path / "sc").exists()
+        self.make_runner(k8s_system, owned_scenario, tmp_path)
 
-    def test_refuses_over_cap(self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path) -> None:
+    def test_create_refuses_without_approval(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with (
+            patch.object(dgd_runs, "reap", return_value=[]),
+            pytest.raises(dgd_runs.GpuBudgetError, match=r"No gpu-appro"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
+
+    def test_create_refuses_over_cap(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
+    ) -> None:
         write_approval(k8s_system.output_path, gpu_count=8, hard_stop_gpu_hours=1.0)
-        with pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
-            self.make_runner(k8s_system, owned_scenario, tmp_path)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        create = Mock()
+        with patch.object(dgd_runs, "reap", return_value=[]), pytest.raises(dgd_runs.GpuBudgetError, match="exceeds"):
+            self.submit(runner, owned_scenario.test_runs[0], create)
+        create.assert_not_called()
 
     def test_dry_run_needs_no_approval(
         self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path
@@ -449,6 +529,42 @@ class TestRunnerIntegration:
 
     def approve(self, k8s_system: KubernetesSystem, gpus: int = 8) -> None:
         write_approval(k8s_system.output_path, gpu_count=gpus, hard_stop_gpu_hours=8.0)
+
+    def create_with(self, created: dict) -> Mock:
+        def fake_create(spec: dict, on_created: Callable[[dict], None]) -> dict:
+            on_created(created)
+            return created
+
+        return Mock(side_effect=fake_create)
+
+    def test_created_dgd_write_failure_deletes_by_uid(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path, isolated_dgd_runs_index: Path
+    ) -> None:
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        created = {"metadata": {"name": "my-graph", "uid": UID, "labels": {RUN_ID_LABEL: RUN_ID}}}
+        with (
+            patch.object(dgd_runs, "reap", return_value=[]),
+            patch.object(Path, "replace", side_effect=OSError("disk")),
+            patch.object(KubernetesSystem, "_delete_dgd_by_uid") as delete,
+            pytest.raises(OSError, match="disk"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], self.create_with(created))
+        assert delete.call_args.args[:3][::2] == ("my-graph", UID)
+
+    def test_created_without_uid_is_never_deleted_by_name(
+        self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path, isolated_dgd_runs_index: Path
+    ) -> None:
+        self.approve(k8s_system)
+        runner = self.make_runner(k8s_system, owned_scenario, tmp_path)
+        created = {"metadata": {"name": "my-graph", "labels": {RUN_ID_LABEL: RUN_ID}}}
+        with (
+            patch.object(dgd_runs, "reap", return_value=[]),
+            patch.object(KubernetesSystem, "_delete_dgd_by_uid") as delete,
+            pytest.raises(RuntimeError, match=r"my-graph.*without a UID"),
+        ):
+            self.submit(runner, owned_scenario.test_runs[0], self.create_with(created))
+        delete.assert_not_called()
 
     def test_unverified_expired_record_refuses_create(
         self, k8s_system: KubernetesSystem, owned_scenario: TestScenario, tmp_path: Path

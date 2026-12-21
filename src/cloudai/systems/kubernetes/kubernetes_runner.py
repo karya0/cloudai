@@ -50,14 +50,6 @@ class KubernetesRunner(BaseRunner):
     """Implementation of the Runner for a system using Kubernetes."""
 
     def __init__(self, mode: str, system: System, test_scenario: TestScenario, output_path: Path) -> None:
-        # Refused before BaseRunner writes anything: every graph this run would create must fit the GPU-hour cap.
-        # The GPU count is checked again against the DGD spec at create time (the DSE copies test runs).
-        if mode == "run":
-            out = Path(system.output_path).absolute()
-            for tr in test_scenario.test_runs:
-                if _is_owned_dgd(tr):
-                    limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
-                    dgd_runs.check_gpu_budget([out, out.parent], limit)
         super().__init__(mode, system, test_scenario, output_path)
         self._deadlines: dict[TestRun, float] = {}
         tests = self.test_scenario.test_runs
@@ -128,7 +120,10 @@ class KubernetesRunner(BaseRunner):
         # Every create must fit the approval: the DGD's own GPU request, not a cached count.
         system_out = Path(k8s_system.output_path).absolute()
         limit = parse_time_limit(tr.time_limit).total_seconds() if tr.time_limit else None
-        _, gpu_count = dgd_runs.check_gpu_budget([system_out, system_out.parent], limit, job_spec)
+        templates = dgd_runs.read_claim_templates(
+            k8s_system.custom_objects_api, k8s_system.default_namespace, dgd_runs.claim_template_names(job_spec)
+        )
+        _, gpu_count = dgd_runs.check_gpu_budget([system_out, system_out.parent], limit, job_spec, templates)
         # A graph is never created unless its index entry can be written.
         dgd_runs.check_index_writable()
 
@@ -183,13 +178,13 @@ class KubernetesRunner(BaseRunner):
 
         def persist(created: dict) -> None:
             nonlocal accepted_job
-            if deadline is not None:
-                accepted_job = make_job(created)
-            path = tr.output_path / CREATED_DGD_FILE_NAME
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(created, indent=2, default=str))
-            tmp.replace(path)
             try:
+                if deadline is not None:
+                    accepted_job = make_job(created)
+                path = tr.output_path / CREATED_DGD_FILE_NAME
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(created, indent=2, default=str))
+                tmp.replace(path)
                 assert tr.time_limit  # checked with the GPU-hour cap when the runner was created
                 record = dgd_runs.new_record(
                     created=created,
@@ -204,6 +199,13 @@ class KubernetesRunner(BaseRunner):
             except Exception:
                 # Fail closed: a graph without a recoverable index entry must not run. Delete it by the UID in hand.
                 name, uid = created["metadata"].get("name"), created["metadata"].get("uid")
+                if not uid:
+                    # Never delete by name: that could remove another graph. Needs manual cleanup.
+                    logging.exception(f"Cannot record DynamoGraphDeployment run {name}; it has no UID, NOT deleting")
+                    raise RuntimeError(
+                        f"DynamoGraphDeployment '{name}' was created without a UID and cannot be recorded; "
+                        "delete it by hand"
+                    ) from None
                 logging.exception(f"Cannot record DynamoGraphDeployment run {name}; deleting it by UID")
                 try:
                     version = k8s_system._dgd_version(job_spec.get("apiVersion", ""))

@@ -32,7 +32,7 @@ import json
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -98,23 +98,85 @@ def _gpu_quantity(resources: Any, where: str) -> int:
     return 0
 
 
-def dgd_gpu_count(spec: dict[str, Any]) -> int:
-    """GPUs the DGD asks for: per component, replicas x nodeCount x (GPUs of its containers), summed."""
+GPU_DEVICE_CLASS = "gpu.nvidia.com"
+ClaimTemplates = Mapping[str, Any]
+
+
+def claim_template_names(spec: dict[str, Any]) -> set[str]:
+    """Names of the ResourceClaimTemplates the DGD's pod specs reference."""
+    names: set[str] = set()
+    for comp in (spec.get("spec") or {}).get("components") or []:
+        pod = (comp.get("podTemplate") or {}).get("spec") or {}
+        for claim in pod.get("resourceClaims") or []:
+            if claim.get("resourceClaimTemplateName"):
+                names.add(claim["resourceClaimTemplateName"])
+    return names
+
+
+def read_claim_templates(custom: Any, namespace: str, names: set[str]) -> dict[str, Any]:
+    """Read the named ResourceClaimTemplates (a DGD only names them; the device counts live in the namespace)."""
+    found: dict[str, Any] = {}
+    for name in sorted(names):
+        try:
+            found[name] = custom.get_namespaced_custom_object(
+                "resource.k8s.io", "v1", namespace, "resourceclaimtemplates", name, _request_timeout=30
+            )
+        except Exception as exc:
+            raise GpuBudgetError(
+                f"ResourceClaimTemplate {name!r} cannot be read ({type(exc).__name__}); refusing to create"
+            ) from exc
+    return found
+
+
+def _claim_gpus(claim: dict[str, Any], templates: ClaimTemplates | None, where: str) -> int:
+    """GPUs one pod-level resourceClaim yields; a claim whose count cannot be resolved refuses."""
+    cname = claim.get("name")
+    tname = claim.get("resourceClaimTemplateName")
+    if not tname or templates is None or tname not in templates:
+        raise GpuBudgetError(
+            f"{where}: resourceClaim {cname!r} ({tname or claim.get('resourceClaimName')!r}) has no "
+            "ResourceClaimTemplate to count GPUs from; refusing to create"
+        )
+    devices = (((templates[tname].get("spec") or {}).get("spec") or {}).get("devices")) or {}
+    total = 0
+    for req in devices.get("requests") or []:
+        body = req.get("exactly") or req
+        if "firstAvailable" in req:
+            raise GpuBudgetError(f"{where}: claim {cname!r} ({tname}) uses firstAvailable; refusing to create")
+        if body.get("deviceClassName") != GPU_DEVICE_CLASS:
+            continue
+        mode, count = body.get("allocationMode", "ExactCount"), body.get("count", 1)
+        if mode != "ExactCount" or isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise GpuBudgetError(
+                f"{where}: claim {cname!r} ({tname}) has allocationMode {mode!r}, count {count!r}; GPUs not countable; "
+                "refusing to create"
+            )
+        total += count
+    return total
+
+
+def dgd_gpu_count(spec: dict[str, Any], claim_templates: ClaimTemplates | None = None) -> int:
+    """
+    GPUs the DGD asks for: per component, max(replicas, 1) x nodeCount x (GPUs per pod), summed.
+
+    Per pod: the nvidia.com/gpu limits/requests of its containers plus the GPU devices of its DRA resourceClaims
+    (counted through claim_templates, by template name). replicas is floored at 1 as a conservative upper bound: a
+    zero-replica component (e.g. a GaaS consumer) may start while the producer is still active, so it is in the peak.
+    """
     total = 0
     for comp in (spec.get("spec") or {}).get("components") or []:
         name = comp.get("name")
+        where = f"component {name!r}"
         replicas = comp.get("replicas", 1)
         nodes = (comp.get("multinode") or {}).get("nodeCount", 1)
         if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (replicas, nodes)):
             raise GpuBudgetError(f"component {name!r}: replicas/nodeCount must be whole numbers; refusing to create")
         pod = (comp.get("podTemplate") or {}).get("spec") or {}
-        main = sum(_gpu_quantity(c.get("resources"), f"component {name!r}") for c in pod.get("containers") or [])
-        init = max(
-            (_gpu_quantity(c.get("resources"), f"component {name!r}") for c in pod.get("initContainers") or []),
-            default=0,
-        )
-        per_pod = max(main, init) + _gpu_quantity(comp.get("resources"), f"component {name!r}")
-        total += replicas * nodes * per_pod
+        main = sum(_gpu_quantity(c.get("resources"), where) for c in pod.get("containers") or [])
+        init = max((_gpu_quantity(c.get("resources"), where) for c in pod.get("initContainers") or []), default=0)
+        dra = sum(_claim_gpus(c, claim_templates, where) for c in pod.get("resourceClaims") or [])
+        per_pod = max(main, init) + _gpu_quantity(comp.get("resources"), where) + dra
+        total += max(replicas, 1) * nodes * per_pod
     return total
 
 
@@ -137,7 +199,10 @@ def _load_approval(search_dirs: list[Path]) -> tuple[Path, int, float]:
 
 
 def check_gpu_budget(
-    search_dirs: list[Path], time_limit_seconds: float | None, dgd_spec: dict[str, Any] | None = None
+    search_dirs: list[Path],
+    time_limit_seconds: float | None,
+    dgd_spec: dict[str, Any] | None = None,
+    claim_templates: ClaimTemplates | None = None,
 ) -> tuple[Path, int]:
     """
     Refuse unless time_limit x GPUs <= hard_stop_gpu_hours of the first gpu-approval.json in search_dirs.
@@ -151,7 +216,7 @@ def check_gpu_budget(
     if time_limit_seconds is None or time_limit_seconds <= 0:
         raise GpuBudgetError("ai_dynamo_k8s needs a positive time_limit to check the GPU-hour cap; refusing to create")
     if dgd_spec is not None:
-        requested = dgd_gpu_count(dgd_spec)
+        requested = dgd_gpu_count(dgd_spec, claim_templates)
         if requested <= 0:
             raise GpuBudgetError("The DGD requests no GPUs, so its GPU count cannot be checked; refusing to create")
         if requested > gpus:
@@ -265,6 +330,8 @@ def read_index(index: Path | None = None) -> tuple[dict[str, dict[str, Any]], li
             rec = json.loads(line)
             if not isinstance(rec, dict) or not isinstance(rec.get("uid"), str):
                 raise ValueError("not a run record")
+            if rec.get("status") not in ("open", "done"):
+                raise ValueError(f"unknown status {rec.get('status')!r}")
             records[rec["uid"]] = rec
         except Exception as exc:
             errors.append(f"{path}:{n}: unreadable run record ({type(exc).__name__}: {exc})")
