@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 
 GRAPH_LABEL = "nvidia.com/dynamo-graph-deployment-name"
 COMPONENT_LABEL = "nvidia.com/dynamo-component"
-COMPONENT_TYPE_LABEL = "nvidia.com/dynamo-component-type"
 PLURAL = "dynamographdeployments"
 
 # Both Dynamo's native Kubernetes and Grove scheduling paths are supported.
@@ -186,21 +185,6 @@ def require_same_pod(ctx: DriverContext, pod: V1Pod, component: str) -> V1Pod:
     ):
         raise RuntimeError(f"Component {component!r} no longer has the one expected pod {expected.name!r}")
     return live[0]
-
-
-def delete_pod(ctx: DriverContext, pod: V1Pod, *, component: str) -> None:
-    current = require_same_pod(ctx, pod, component)
-    meta = pod_metadata(current)
-    if not pod_ready(current):
-        raise RuntimeError(f"Refusing to delete a pod that is not Ready: {meta.name}")
-    if (meta.labels or {}).get(COMPONENT_TYPE_LABEL) == "frontend":
-        raise RuntimeError(f"Refusing to delete a frontend pod: {meta.name}")
-    ctx.core_v1.delete_namespaced_pod(
-        meta.name,
-        ctx.namespace,
-        body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=meta.uid)),
-        _request_timeout=ctx.request_timeout(),
-    )
 
 
 def wait_for_pod_gone(ctx: DriverContext, pod: V1Pod, *, component: str) -> None:

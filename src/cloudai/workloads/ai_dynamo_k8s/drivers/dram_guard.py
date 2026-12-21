@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .pods import list_pods, object_dict, pod_metadata, wait_for_pod
+from .pods import list_pods, object_dict, wait_for_pod
 
 if TYPE_CHECKING:
     from .base import DriverContext
@@ -253,7 +253,7 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
     )
     if _owner_string(source_meta["cache_owner_id"]) != owner or int(publisher) != source_meta["publisher_id"]:
         raise RuntimeError("The advertised source differs from the helper startup identity.")
-    _require_slot_zero(ctx, component, pod, owner)
+    _require_slot_zero(component, pod, owner)
     raw_endpoint = urlsplit(ad["raw_zmq_endpoint"])
     if (
         raw_endpoint.scheme != "tcp"
@@ -281,14 +281,10 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
 _GROVE_INDEX = "grove.io/podclique-pod-index"
 
 
-def _require_slot_zero(ctx: DriverContext, component: str, pod: Any, owner: str) -> None:
-    """Grove labels the Pod index; without Grove the component label must select exactly this one Pod."""
+def _require_slot_zero(component: str, pod: Any, owner: str) -> None:
+    """Grove labels the Pod index; without Grove, _same has already required this to be the component's only Pod."""
     index = (pod.metadata.labels or {}).get(_GROVE_INDEX)
-    if index is None:
-        pods = list_pods(ctx, component)
-        if len(pods) != 1 or pod_metadata(pods[0]).uid != pod.metadata.uid:
-            raise RuntimeError(f"Without a Grove Pod index, {component} must have exactly one Pod; found {len(pods)}.")
-    elif index != "0":
+    if index is not None and index != "0":
         raise RuntimeError(f"The standalone Guard PoC requires the {component} Pod at Grove index zero.")
     if int(owner.rsplit("/", 1)[1], 16) != 0:
         raise RuntimeError("The standalone Guard PoC requires exactly one worker in slot zero.")

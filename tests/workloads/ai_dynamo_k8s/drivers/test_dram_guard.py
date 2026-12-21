@@ -21,8 +21,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
+from cloudai.workloads.ai_dynamo_k8s.drivers.pods import COMPONENT_LABEL, GRAPH_LABEL
 
 
 def _jsonl(*records):
@@ -124,6 +126,11 @@ def _patch_run(monkeypatch, seed=None):
     return worker, probe, wait
 
 
+def _assert_nothing_deleted(ctx):
+    ctx.core_v1.delete_namespaced_pod.assert_not_called()
+    ctx.custom_objects_api.delete_namespaced_custom_object.assert_not_called()
+
+
 def test_failed_seed_writes_no_result(monkeypatch, tmp_path):
     _patch_run(monkeypatch, seed=Mock(side_effect=RuntimeError("no seed acknowledgement")))
     core_v1 = Mock()
@@ -132,7 +139,7 @@ def test_failed_seed_writes_no_result(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="no seed acknowledgement"):
         dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
 
-    core_v1.delete_namespaced_pod.assert_not_called()
+    _assert_nothing_deleted(ctx)
     assert not (tmp_path / "dram-guard-result.json").exists()
 
 
@@ -143,7 +150,7 @@ def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path)
 
     dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
 
-    core_v1.delete_namespaced_pod.assert_not_called()
+    _assert_nothing_deleted(ctx)
     assert [c.args[3] for c in probe.call_args_list] == [worker, worker]
     assert wait.call_count == 2
     assert (tmp_path / "dram-guard-result.json").exists()
@@ -171,19 +178,8 @@ def _pod(uid, labels):
 
 
 @pytest.mark.parametrize("labels", [{"grove.io/podclique-pod-index": "0"}, {"pod-template-hash": "89b464755"}, None])
-def test_slot_zero_accepts_grove_index_or_a_single_component_pod(monkeypatch, tmp_path, labels):
-    pod = _pod("worker-uid", labels)
-    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod]))
-
-    dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, _SLOT_ZERO)
-
-
-def test_slot_zero_without_grove_index_rejects_more_than_one_pod(monkeypatch, tmp_path):
-    pod = _pod("worker-uid", {"pod-template-hash": "89b464755"})
-    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod, _pod("other-uid", {})]))
-
-    with pytest.raises(RuntimeError, match="exactly one Pod; found 2"):
-        dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, _SLOT_ZERO)
+def test_slot_zero_accepts_grove_index_or_no_index(labels):
+    dram_guard._require_slot_zero("worker", _pod("worker-uid", labels), _SLOT_ZERO)
 
 
 @pytest.mark.parametrize(
@@ -193,9 +189,48 @@ def test_slot_zero_without_grove_index_rejects_more_than_one_pod(monkeypatch, tm
         ({}, _SLOT_ZERO[:-1] + "1"),
     ],
 )
-def test_slot_zero_rejects_nonzero_index_or_owner_slot(monkeypatch, tmp_path, labels, owner):
-    pod = _pod("worker-uid", labels)
-    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod]))
-
+def test_slot_zero_rejects_nonzero_index_or_owner_slot(labels, owner):
     with pytest.raises(RuntimeError, match="zero"):
-        dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, owner)
+        dram_guard._require_slot_zero("worker", _pod("worker-uid", labels), owner)
+
+
+def _graph_pod(name, uid):
+    labels = {COMPONENT_LABEL: "worker", GRAPH_LABEL: "graph", RUN_ID_LABEL: "test"}
+    owner = SimpleNamespace(
+        controller=True, api_version="nvidia.com/v1beta1", kind="DynamoGraphDeployment", name="graph", uid="graph-uid"
+    )
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name, uid=uid, labels=labels, namespace="bench", deletion_timestamp=None, owner_references=[owner]
+        ),
+        status=SimpleNamespace(pod_ip="192.0.2.2", container_statuses=[]),
+    )
+
+
+@pytest.mark.parametrize(("pods", "error"), [(["a"], None), (["a", "b"], "Expected one worker, found 2")])
+def test_run_requires_the_one_worker_pod_through_the_real_selector(monkeypatch, tmp_path, pods, error):
+    real_same, real_stamp = dram_guard._same, dram_guard._stamp
+    _patch_run(monkeypatch)
+    core_v1 = Mock()
+    core_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[_graph_pod(n, f"{n}-uid") for n in pods])
+    ctx = _ctx(tmp_path, core_v1)
+    ctx.custom_objects_api.get_namespaced_custom_object.return_value = {
+        "metadata": {"uid": "graph-uid", "name": "graph", "namespace": "bench", "labels": {RUN_ID_LABEL: "test"}}
+    }
+    reached = []
+
+    def producer(ctx, args, stamp, phase):
+        pod = real_same(ctx, args.worker_component, real_stamp(_graph_pod("a", "a-uid"), ()))
+        dram_guard._require_slot_zero(args.worker_component, pod, _SLOT_ZERO)
+        reached.append(pod.metadata.uid)
+        return dram_guard._Producer("tcp://192.0.2.2:23280", "inc", "owner", 1, 2, "dynamo", "tcp://x", "t", "digest")
+
+    monkeypatch.setattr(dram_guard, "_producer", producer)
+
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+    else:
+        dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+        assert reached == ["a-uid"]
+    _assert_nothing_deleted(ctx)
