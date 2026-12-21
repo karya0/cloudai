@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import re
@@ -312,29 +311,6 @@ signal.setitimer(signal.ITIMER_REAL, float(limit))
 data = json.loads(raw)
 """
 
-_BOOTSTRAP = """
-import tempfile
-from pathlib import Path
-
-if (os.environ.get("POD_NAMESPACE"), os.environ.get("GRAPH_LABEL")) != (data["namespace"], data["graph"]):
-    sys.exit("frontend graph identity changed before bootstrap")
-base = Path("/guard-bootstrap")
-target = base / "ready"
-if os.path.lexists(target):
-    sys.exit("Guard bootstrap already published")
-with tempfile.TemporaryDirectory(dir=base) as tmp:
-    staged = Path(tmp) / "ready"
-    staged.mkdir(mode=0o755)
-    for name, body in data["files"].items():
-        (staged / name).write_text(body)
-    (staged / "GO").write_text(data["digest"] + "\\n")
-    staged.rename(target)
-for name, body in data["files"].items():
-    if (target / name).read_text() != body:
-        sys.exit("published Guard bootstrap differs")
-print((target / "GO").read_text().strip())
-"""
-
 _HTTP = """
 import http.client
 import time
@@ -509,47 +485,6 @@ def _exec(
     return (ctx.output_dir / artifact).read_text()
 
 
-def _bootstrap(ctx: DriverContext, args: DriverArgs, frontend: dict, producer: _Producer) -> None:
-    endpoint = f"tcp://{_address(frontend['ip'])}:23380"
-    owner = producer.owner.rsplit("/", 1)[0] + f"/{1:032x}"
-    guard = {
-        "compatibility_digest": producer.digest,
-        "sources": [
-            {
-                "endpoint": producer.endpoint,
-                "incarnation": producer.incarnation,
-                "source_id": producer.owner,
-                "source_incarnation": str(producer.publisher),
-            }
-        ],
-    }
-    router = {
-        "endpoint": f"{producer.namespace}/backend/generate",
-        "model_name": args.model,
-        "block_size": args.block_size,
-        "owner_id": owner,
-        "control_endpoint": endpoint,
-        "snapshot_path": "/guard-residency/residency.json",
-    }
-    _save(ctx, "guard.json", guard)
-    _save(ctx, "router.json", router)
-    files = {
-        f"{key}.json": json.dumps(value, sort_keys=True) + "\n" for key, value in (("guard", guard), ("router", router))
-    }
-    digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
-    published = _exec(
-        ctx,
-        frontend,
-        args.frontend_component,
-        "main",
-        _BOOTSTRAP,
-        {"namespace": ctx.namespace, "graph": ctx.name, "files": files, "digest": digest},
-        "bootstrap.txt",
-    )
-    if published.strip() != digest:
-        raise RuntimeError("No matching Guard bootstrap publication was observed.")
-
-
 def _request(args: DriverArgs, tokens: list[int]) -> dict:
     return {"model": args.model, "prompt": tokens, "max_tokens": 1, "temperature": 0, "stream": False}
 
@@ -563,26 +498,27 @@ for index in range(data["count"]):
 """
 )
 
+# The Guard replaces this file atomically with a full cut every second (KVCR residency.py:28-48).
+_COPY_FEED = "/guard-residency/confirmed-copies.json"
+
 _WAIT_SEED = """
 import time
 from pathlib import Path
 
-path = Path("/dram-guard/inventory.jsonl")
+path = Path(data["path"])
 while True:
     if path.is_symlink():
-        sys.exit("Guard inventory must be a regular file")
+        sys.exit("Guard copy feed must be a regular file")
     if path.is_file():
-        with path.open() as source:
-            content = source.read(8 * 1024 * 1024 + 1)
-        if len(content) > 8 * 1024 * 1024:
-            sys.exit("Guard inventory exceeds capture limit")
-        for line in content.splitlines(keepends=True):
-            if not line.endswith("\\n"):
-                continue
-            event = json.loads(line)
-            if event.get("kind") == "hint_completed" and event.get("message_id") == data["message_id"]:
-                print(content, end="")
-                sys.exit(0)
+        content = path.read_text()
+        cut = json.loads(content)
+        if set(cut) != {"guard_incarnation", "guard_endpoint", "complete_native_ids"}:
+            sys.exit("invalid Guard copy feed shape")
+        if cut["guard_endpoint"] != data["endpoint"]:
+            sys.exit("Guard copy feed names another endpoint")
+        if sorted(cut["complete_native_ids"]) == sorted(data["hashes"]):
+            print(content, end="")
+            sys.exit(0)
     time.sleep(0.25)
 """
 
@@ -669,29 +605,20 @@ def _hashes(capture: str, primer: list[int], measured: list[int], size: int) -> 
     return result
 
 
-def _seed_ack(inventory: str, message_id: str, hashes: list[int]) -> None:
-    live: dict[str, int] = {}
-    acknowledgements = []
-    for line in inventory.splitlines():
-        row = json.loads(line)
-        if row.get("kind") == "hint_completed":
-            if row.get("message_id") == message_id:
-                acknowledgements.append(row)
-        elif row["removed"]:
-            for key in row["keys"]:
-                live.pop(key, None)
-            remove_hashes = set(row["block_hashes"])
-            live = {key: alias for key, alias in live.items() if alias not in remove_hashes}
-        else:
-            live.update(zip(row["keys"], row["block_hashes"], strict=True))
-    ack = _only(acknowledgements, "Guard acknowledgement of the direct seed")
+def _seed_ack(feed: str, endpoint: str, hashes: list[int]) -> None:
+    """Require the v2 copy feed (KVCR residency.py:22-25) to list exactly the seeded native IDs for this Guard."""
+    cut = json.loads(feed)
+    ids = cut.get("complete_native_ids")
     if (
-        ack.get("action_type") != "kv.prefetch"
-        or ack.get("action_id") != "a1"
-        or sorted(ack["block_hashes"]) != sorted(hashes)
-        or any(list(live.values()).count(h) != 1 for h in hashes)
+        set(cut) != {"guard_incarnation", "guard_endpoint", "complete_native_ids"}
+        or not isinstance(cut["guard_incarnation"], str)
+        or not cut["guard_incarnation"]
+        or cut["guard_endpoint"] != endpoint
+        or not isinstance(ids, list)
+        or any(type(i) is not int for i in ids)
+        or sorted(ids) != sorted(hashes)
     ):
-        raise RuntimeError("Guard inventory does not confirm every seed block.")
+        raise RuntimeError("Guard copy feed does not confirm exactly the seed blocks.")
 
 
 def _seed(
@@ -705,6 +632,7 @@ def _seed(
 ) -> None:
     victim = args.worker_component
     message_id = f"{ctx.run_id}-guard-seed"
+    guard_endpoint = f"tcp://{_address(frontend['ip'])}:23380"
     envelope = {
         "model": args.model,
         "token_ids": tokens,
@@ -720,7 +648,7 @@ def _seed(
                     "action_type": "kv.prefetch",
                     "action_version": "1.0",
                     "payload": {
-                        "destination_control_endpoint": f"tcp://{_address(frontend['ip'])}:23380",
+                        "destination_control_endpoint": guard_endpoint,
                         "block_hashes": hashes,
                     },
                 }
@@ -739,16 +667,16 @@ def _seed(
     )
     if json.loads(replies.splitlines()[-1]) != {"seed_target": producer.worker_id, "message_id": message_id}:
         raise RuntimeError("Direct seed reply does not identify the intended worker.")
-    inventory = _exec(
+    feed = _exec(
         ctx,
         frontend,
         args.frontend_component,
         "kvcr-service",
         _WAIT_SEED,
-        {"message_id": message_id},
-        "inventory-before.jsonl",
+        {"path": _COPY_FEED, "endpoint": guard_endpoint, "hashes": hashes},
+        "confirmed-copies-seed.json",
     )
-    _seed_ack(inventory, message_id, hashes)
+    _seed_ack(feed, guard_endpoint, hashes)
 
 
 def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> None:
@@ -759,7 +687,7 @@ def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> No
         args.frontend_component,
         "kvcr-service",
         _READ,
-        {"path": "/guard-residency/confirmed-copies.json"},
+        {"path": _COPY_FEED},
         f"confirmed-copies-{stage}.json",
     )
     _log_to(ctx, frontend, args.frontend_component, "main", f"router-{stage}.log")
@@ -808,9 +736,9 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
     worker = _stamp(wait_for_pod(ctx, args.worker_component), worker_names)
     _save(ctx, "pods-before.json", {"frontend": frontend, "worker": worker})
     producer = _producer(ctx, args, worker, "producer")
-    _bootstrap(ctx, args, frontend, producer)
+    # v2 has no bootstrap publication; wait for the Frontend to be ready with its Guard unchanged.
     if _stamp(wait_for_pod(ctx, args.frontend_component), control_names) != frontend:
-        raise RuntimeError("Frontend or Guard changed during bootstrap.")
+        raise RuntimeError("Frontend or Guard changed before it became ready.")
     _same(ctx, args.worker_component, worker)
 
     size = args.block_size
@@ -859,15 +787,6 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
     _same(ctx, args.frontend_component, frontend)
     warm_ms = _probe(ctx, args, frontend, worker, "warm", measured)
     cold_ms = _probe(ctx, args, frontend, worker, "cold", cold)
-    _exec(
-        ctx,
-        frontend,
-        args.frontend_component,
-        "kvcr-service",
-        _READ,
-        {"path": "/dram-guard/inventory.jsonl"},
-        "inventory-after.jsonl",
-    )
     _cut(ctx, args, frontend, "after")
     _save(
         ctx,

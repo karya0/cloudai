@@ -71,20 +71,47 @@ def test_rejects_ambiguous_or_stale_native_chain(bad):
         dram_guard._hashes(capture, [10, 11], [20, 21], 2)
 
 
-def test_seed_ack_requires_live_inventory_and_matching_message():
-    store = {"keys": ["block"], "block_hashes": [42], "removed": False}
-    ack = {
-        "kind": "hint_completed",
-        "message_id": "seed",
-        "action_id": "a1",
-        "action_type": "kv.prefetch",
-        "block_hashes": [42],
-    }
-    dram_guard._seed_ack(_jsonl(store, ack), "seed", [42])
-    with pytest.raises(RuntimeError):
-        dram_guard._seed_ack(_jsonl(store, {**ack, "message_id": "wrong"}), "seed", [42])
-    with pytest.raises(RuntimeError):
-        dram_guard._seed_ack(_jsonl(store, ack, {**store, "removed": True}), "seed", [42])
+_GUARD = "tcp://192.0.2.1:23380"
+_FEED = {"guard_incarnation": "a" * 32, "guard_endpoint": _GUARD, "complete_native_ids": [41, 42]}
+
+
+def test_seed_ack_accepts_exactly_the_seeded_ids():
+    dram_guard._seed_ack(json.dumps(_FEED), _GUARD, [42, 41])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"guard_endpoint": "tcp://192.0.2.9:23380"},
+        {"complete_native_ids": [42]},
+        {"complete_native_ids": [41, 42, 43]},
+        {"complete_native_ids": [41, "42"]},
+        {"guard_incarnation": ""},
+        {"sequence": 1},
+    ],
+)
+def test_seed_ack_rejects_other_guard_ids_or_shape(change):
+    with pytest.raises(RuntimeError, match="copy feed"):
+        dram_guard._seed_ack(json.dumps({**_FEED, **change}), _GUARD, [41, 42])
+
+
+def test_wait_seed_script_compiles():
+    compile(dram_guard._EXEC + dram_guard._WAIT_SEED, "wait-seed", "exec")
+
+
+def test_seed_waits_on_the_copy_feed_in_kvcr_service(monkeypatch, tmp_path):
+    reply = json.dumps({"seed_target": 2, "message_id": "test-guard-seed"})
+    exec_ = Mock(side_effect=[reply, json.dumps(_FEED)])
+    monkeypatch.setattr(dram_guard, "_exec", exec_)
+    frontend, worker = {"uid": "frontend", "ip": "192.0.2.1"}, {"uid": "original", "ip": "192.0.2.2"}
+    producer = dram_guard._Producer(_GUARD, "inc", "owner", 1, 2, "dynamo", "tcp://x", "t", "digest")
+
+    dram_guard._seed(_ctx(tmp_path), dram_guard.DriverArgs(), frontend, worker, producer, [1, 2], [41, 42])
+
+    _, stamp, component, container, script, data, artifact = exec_.call_args.args
+    assert (stamp, component, container, script) == (frontend, "Frontend", "kvcr-service", dram_guard._WAIT_SEED)
+    assert data == {"path": "/guard-residency/confirmed-copies.json", "endpoint": _GUARD, "hashes": [41, 42]}
+    assert artifact == "confirmed-copies-seed.json"
 
 
 def _ctx(tmp_path, core_v1=None):
@@ -115,7 +142,6 @@ def _patch_run(monkeypatch, seed=None):
     monkeypatch.setattr(dram_guard, "wait_for_pod", wait)
     monkeypatch.setattr(dram_guard, "_stamp", lambda pod, _: pod)
     monkeypatch.setattr(dram_guard, "_producer", Mock(return_value=producer))
-    monkeypatch.setattr(dram_guard, "_bootstrap", Mock())
     monkeypatch.setattr(dram_guard, "_same", Mock())
     monkeypatch.setattr(dram_guard, "_exec", Mock())
     monkeypatch.setattr(dram_guard, "_log_to", Mock())
@@ -145,6 +171,8 @@ def test_failed_seed_writes_no_result(monkeypatch, tmp_path):
 
 def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path):
     worker, probe, wait = _patch_run(monkeypatch)
+    exec_ = Mock()
+    monkeypatch.setattr(dram_guard, "_exec", exec_)
     core_v1 = Mock()
     ctx = _ctx(tmp_path, core_v1)
 
@@ -153,6 +181,9 @@ def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path)
     _assert_nothing_deleted(ctx)
     assert [c.args[3] for c in probe.call_args_list] == [worker, worker]
     assert wait.call_count == 2
+    # No bootstrap publication and no inventory read: only the capture and the two copy-feed cuts.
+    artifacts = [c.args[6] for c in exec_.call_args_list]
+    assert artifacts == ["native-frames.jsonl", "confirmed-copies-before.json", "confirmed-copies-after.json"]
     assert (tmp_path / "dram-guard-result.json").exists()
 
 
