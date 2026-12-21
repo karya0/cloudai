@@ -16,6 +16,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -84,30 +85,16 @@ def test_seed_ack_requires_live_inventory_and_matching_message():
         dram_guard._seed_ack(_jsonl(store, ack, {**store, "removed": True}), "seed", [42])
 
 
-def test_failed_seed_cannot_delete_worker(monkeypatch, tmp_path):
-    frontend = {"uid": "frontend", "ip": "192.0.2.1"}
-    worker = {"uid": "original", "ip": "192.0.2.2"}
-    producer = dram_guard._Producer(
-        "tcp://192.0.2.2:23280", "inc", "owner", 1, 2, "dynamo", "tcp://192.0.2.2:23080", "topic", "digest"
-    )
-    monkeypatch.setattr(dram_guard, "_wait_containers", Mock(return_value=frontend))
-    monkeypatch.setattr(dram_guard, "wait_for_pod", Mock(side_effect=[worker, frontend]))
-    monkeypatch.setattr(dram_guard, "_stamp", lambda pod, _: pod)
-    monkeypatch.setattr(dram_guard, "_producer", Mock(return_value=producer))
-    monkeypatch.setattr(dram_guard, "_bootstrap", Mock())
-    monkeypatch.setattr(dram_guard, "_same", Mock())
-    monkeypatch.setattr(dram_guard, "_exec", Mock())
-    monkeypatch.setattr(dram_guard, "_hashes", Mock(return_value=[3]))
-    monkeypatch.setattr(dram_guard, "_seed", Mock(side_effect=RuntimeError("no seed acknowledgement")))
-    delete = Mock()
-    monkeypatch.setattr(dram_guard, "delete_pod", delete)
-    ctx = DriverContext(
+
+
+def _ctx(tmp_path, core_v1=None):
+    return DriverContext(
         name="graph",
         uid="graph-uid",
         namespace="bench",
         api_version="nvidia.com/v1beta1",
         run_id="test",
-        core_v1=Mock(),
+        core_v1=core_v1 or Mock(),
         custom_objects_api=Mock(),
         output_dir=tmp_path,
         deadline=time.monotonic() + 60,
@@ -115,8 +102,102 @@ def test_failed_seed_cannot_delete_worker(monkeypatch, tmp_path):
         kube_context="bench",
     )
 
+
+def _patch_run(monkeypatch, seed=None):
+    frontend = {"uid": "frontend", "ip": "192.0.2.1"}
+    worker = {"uid": "original", "ip": "192.0.2.2"}
+    producer = dram_guard._Producer(
+        "tcp://192.0.2.2:23280", "inc", "owner", 1, 2, "dynamo", "tcp://192.0.2.2:23080", "topic", "digest"
+    )
+    # Two Pod waits only: any wait for a replacement Worker exhausts the side effects.
+    monkeypatch.setattr(dram_guard, "_wait_containers", Mock(return_value=frontend))
+    wait = Mock(side_effect=[worker, frontend])
+    monkeypatch.setattr(dram_guard, "wait_for_pod", wait)
+    monkeypatch.setattr(dram_guard, "_stamp", lambda pod, _: pod)
+    monkeypatch.setattr(dram_guard, "_producer", Mock(return_value=producer))
+    monkeypatch.setattr(dram_guard, "_bootstrap", Mock())
+    monkeypatch.setattr(dram_guard, "_same", Mock())
+    monkeypatch.setattr(dram_guard, "_exec", Mock())
+    monkeypatch.setattr(dram_guard, "_log_to", Mock())
+    monkeypatch.setattr(dram_guard, "_hashes", Mock(return_value=[3]))
+    monkeypatch.setattr(dram_guard, "_seed", seed or Mock())
+    probe = Mock(return_value=1.0)
+    monkeypatch.setattr(dram_guard, "_probe", probe)
+    return worker, probe, wait
+
+
+def test_failed_seed_writes_no_result(monkeypatch, tmp_path):
+    _patch_run(monkeypatch, seed=Mock(side_effect=RuntimeError("no seed acknowledgement")))
+    core_v1 = Mock()
+    ctx = _ctx(tmp_path, core_v1)
+
     with pytest.raises(RuntimeError, match="no seed acknowledgement"):
         dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
 
-    delete.assert_not_called()
+    core_v1.delete_namespaced_pod.assert_not_called()
     assert not (tmp_path / "dram-guard-result.json").exists()
+
+
+def test_run_probes_the_seeded_worker_without_deleting_it(monkeypatch, tmp_path):
+    worker, probe, wait = _patch_run(monkeypatch)
+    core_v1 = Mock()
+    ctx = _ctx(tmp_path, core_v1)
+
+    dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+
+    core_v1.delete_namespaced_pod.assert_not_called()
+    assert [c.args[3] for c in probe.call_args_list] == [worker, worker]
+    assert wait.call_count == 2
+    assert (tmp_path / "dram-guard-result.json").exists()
+
+
+def test_cut_reads_the_v2_copy_feed_through_kvcr_service(monkeypatch, tmp_path):
+    exec_ = Mock()
+    monkeypatch.setattr(dram_guard, "_exec", exec_)
+    monkeypatch.setattr(dram_guard, "_log_to", Mock())
+    frontend = {"uid": "frontend", "ip": "192.0.2.1"}
+
+    dram_guard._cut(_ctx(tmp_path), dram_guard.DriverArgs(), frontend, "before")
+
+    _, stamp, component, container, script, data, artifact = exec_.call_args.args
+    assert (stamp, component, container, script) == (frontend, "Frontend", "kvcr-service", dram_guard._READ)
+    assert data == {"path": "/guard-residency/confirmed-copies.json"}
+    assert artifact == "confirmed-copies-before.json"
+
+
+_SLOT_ZERO = f"{'01' * 16}:{'02' * 16}/{'03' * 8}/{0:032x}"
+
+
+def _pod(uid, labels):
+    return SimpleNamespace(metadata=SimpleNamespace(uid=uid, labels=labels))
+
+
+@pytest.mark.parametrize("labels", [{"grove.io/podclique-pod-index": "0"}, {"pod-template-hash": "89b464755"}, None])
+def test_slot_zero_accepts_grove_index_or_a_single_component_pod(monkeypatch, tmp_path, labels):
+    pod = _pod("worker-uid", labels)
+    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod]))
+
+    dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, _SLOT_ZERO)
+
+
+def test_slot_zero_without_grove_index_rejects_more_than_one_pod(monkeypatch, tmp_path):
+    pod = _pod("worker-uid", {"pod-template-hash": "89b464755"})
+    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod, _pod("other-uid", {})]))
+
+    with pytest.raises(RuntimeError, match="exactly one Pod; found 2"):
+        dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, _SLOT_ZERO)
+
+
+@pytest.mark.parametrize(
+    ("labels", "owner"),
+    [
+        ({"grove.io/podclique-pod-index": "1"}, _SLOT_ZERO),
+        ({}, _SLOT_ZERO[:-1] + "1"),
+    ],
+)
+def test_slot_zero_rejects_nonzero_index_or_owner_slot(monkeypatch, tmp_path, labels, owner):
+    pod = _pod("worker-uid", labels)
+    monkeypatch.setattr(dram_guard, "list_pods", Mock(return_value=[pod]))
+
+    with pytest.raises(RuntimeError, match="zero"):
+        dram_guard._require_slot_zero(_ctx(tmp_path), "worker", pod, owner)

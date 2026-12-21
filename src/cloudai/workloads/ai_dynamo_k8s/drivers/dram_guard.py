@@ -15,7 +15,7 @@
 # limitations under the License.
 
 
-"""Run a single worker loss against a stable standalone DRAM Guard."""
+"""Seed a stable standalone DRAM Guard from one worker and probe it without deleting the worker."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .pods import delete_pod, list_pods, object_dict, wait_for_pod, wait_for_pod_gone
+from .pods import list_pods, object_dict, pod_metadata, wait_for_pod
 
 if TYPE_CHECKING:
     from .base import DriverContext
@@ -253,8 +253,7 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
     )
     if _owner_string(source_meta["cache_owner_id"]) != owner or int(publisher) != source_meta["publisher_id"]:
         raise RuntimeError("The advertised source differs from the helper startup identity.")
-    if pod.metadata.labels.get("grove.io/podclique-pod-index") != "0" or int(owner.rsplit("/", 1)[1], 16) != 0:
-        raise RuntimeError("The standalone Guard PoC requires exactly one worker in slot zero.")
+    _require_slot_zero(ctx, component, pod, owner)
     raw_endpoint = urlsplit(ad["raw_zmq_endpoint"])
     if (
         raw_endpoint.scheme != "tcp"
@@ -277,6 +276,22 @@ def _producer(ctx: DriverContext, args: DriverArgs, stamp: dict, phase: str) -> 
         ad["raw_topic"],
         digest,
     )
+
+
+_GROVE_INDEX = "grove.io/podclique-pod-index"
+
+
+def _require_slot_zero(ctx: DriverContext, component: str, pod: Any, owner: str) -> None:
+    """Grove labels the Pod index; without Grove the component label must select exactly this one Pod."""
+    index = (pod.metadata.labels or {}).get(_GROVE_INDEX)
+    if index is None:
+        pods = list_pods(ctx, component)
+        if len(pods) != 1 or pod_metadata(pods[0]).uid != pod.metadata.uid:
+            raise RuntimeError(f"Without a Grove Pod index, {component} must have exactly one Pod; found {len(pods)}.")
+    elif index != "0":
+        raise RuntimeError(f"The standalone Guard PoC requires the {component} Pod at Grove index zero.")
+    if int(owner.rsplit("/", 1)[1], 16) != 0:
+        raise RuntimeError("The standalone Guard PoC requires exactly one worker in slot zero.")
 
 
 def _owner_string(raw: dict) -> str:
@@ -741,14 +756,15 @@ def _seed(
 
 
 def _cut(ctx: DriverContext, args: DriverArgs, frontend: dict, stage: str) -> None:
+    # The v2 copy feed is mounted in kvcr-service (its writer) and guard-kv-producer, not in main.
     _exec(
         ctx,
         frontend,
         args.frontend_component,
-        "main",
+        "kvcr-service",
         _READ,
-        {"path": "/guard-residency/residency.json"},
-        f"residency-{stage}.json",
+        {"path": "/guard-residency/confirmed-copies.json"},
+        f"confirmed-copies-{stage}.json",
     )
     _log_to(ctx, frontend, args.frontend_component, "main", f"router-{stage}.log")
     _log_to(ctx, frontend, args.frontend_component, "kvcr-service", f"guard-{stage}.log")
@@ -787,7 +803,7 @@ def _probe(
 
 
 def run(ctx: DriverContext, args: DriverArgs) -> None:
-    """Warm and seed one worker, replace it once, then archive two isolated probes."""
+    """Warm and seed one worker, then archive two isolated probes against the same worker."""
     if args.frontend_component.casefold() == args.worker_component.casefold():
         raise ValueError("Frontend and worker must be distinct DGD components.")
     control_names = ("main", "kvcr-service")
@@ -842,25 +858,11 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
     _seed(ctx, args, frontend, worker, producer, measured, hashes)
     _cut(ctx, args, frontend, "before")
 
-    original = _same(ctx, args.worker_component, worker)
+    # v2 keeps the Worker: no Pod deletion. Both Pods must be unchanged before the probes.
+    _same(ctx, args.worker_component, worker)
     _same(ctx, args.frontend_component, frontend)
-    delete_pod(ctx, original, component=args.worker_component)
-    wait_for_pod_gone(ctx, original, component=args.worker_component)
-    replacement = _stamp(wait_for_pod(ctx, args.worker_component, different_uid=worker["uid"]), worker_names)
-    _same(ctx, args.frontend_component, frontend)
-    _save(ctx, "pods-after.json", {"frontend": frontend, "worker": replacement})
-    consumer = _producer(ctx, args, replacement, "consumer")
-    if (
-        consumer.worker_id == producer.worker_id
-        or consumer.incarnation == producer.incarnation
-        or consumer.publisher == producer.publisher
-        or consumer.owner != producer.owner
-        or consumer.namespace != producer.namespace
-        or consumer.digest != producer.digest
-    ):
-        raise RuntimeError("Replacement is not a new instance of the same worker slot.")
-    warm_ms = _probe(ctx, args, frontend, replacement, "warm", measured)
-    cold_ms = _probe(ctx, args, frontend, replacement, "cold", cold)
+    warm_ms = _probe(ctx, args, frontend, worker, "warm", measured)
+    cold_ms = _probe(ctx, args, frontend, worker, "cold", cold)
     _exec(
         ctx,
         frontend,
