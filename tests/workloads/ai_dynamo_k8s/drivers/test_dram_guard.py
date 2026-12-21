@@ -265,5 +265,6 @@ def test_run_requires_the_one_worker_pod_through_the_real_selector(monkeypatch, 
             dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
     else:
         dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
-        assert reached == ["a-uid"]
+        # run() reads the producer twice: once at start and once to re-check its identity after capture.
+        assert reached == ["a-uid", "a-uid"]
     _assert_nothing_deleted(ctx)
