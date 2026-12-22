@@ -352,6 +352,16 @@ def _parse_not_before(value: str) -> datetime.datetime:
     return when
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    """True when both paths name the same file (symlinks and hard links included)."""
+    try:
+        if a.exists() and b.exists():
+            return a.samefile(b)
+    except OSError:
+        pass
+    return a.resolve() == b.resolve()
+
+
 def _check_reap_args(
     mark_done: str | None,
     uid: str | None,
@@ -382,7 +392,7 @@ def _check_reap_args(
     if reap_log_file is not None:
         from cloudai.systems.kubernetes import dgd_runs
 
-        if reap_log_file.resolve() == (index or dgd_runs.index_path()).resolve():
+        if _same_file(reap_log_file, index or dgd_runs.index_path()):
             raise click.UsageError("--log-file must not be the --index file")
         try:
             reap_log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -443,6 +453,11 @@ def reap_dgds(
     from cloudai.systems.kubernetes import dgd_runs
 
     _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index)
+    if reap_log_file is None:
+        # The top-level handler stays active and opens its file with mode "w", which would truncate the index.
+        root_log_file = click.get_current_context().find_root().params.get("log_file")
+        if root_log_file and _same_file(Path(root_log_file), index or dgd_runs.index_path()):
+            raise click.UsageError("the top-level --log-file must not be the --index file")
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done is not None:
