@@ -871,6 +871,46 @@ def test_reordered_labels_on_unchanged_kvcr_counters_are_not_new_hits(monkeypatc
     assert "KVCR tier did not serve" in claims["consumer reused"]["detail"]
 
 
+def test_escaped_quote_label_values_stay_distinct(tmp_path):
+    (tmp_path / "warm-before.prom").write_text(_kvcr_hits(r'tier="0:primary",model="a\"old"', "1.0"))
+    (tmp_path / "warm-after.prom").write_text(_kvcr_hits(r'tier="0:primary",model="a\"new"', "1.0"))
+
+    got = dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+    assert got == 1
+
+
+def test_empty_label_value_is_the_same_series_as_absent(monkeypatch, tmp_path):
+    w = f"{_R35_WORKER:x}"
+    ordered = f'engine="0",tier="1:kvcr",worker_id="{w}"'
+    # Prometheus treats model="" as absent: the after series is the before series, so no hit was added.
+    edits = {
+        "warm-before.prom": lambda t: t + _kvcr_hits(ordered, "4.0") + _kvcr_bytes(ordered, "2.9360128e+07"),
+        "warm-after.prom": lambda t: t.replace(ordered, ordered + ',model=""'),
+    }
+    _, claims = _replay(monkeypatch, tmp_path, edits)
+
+    assert claims["consumer reused"]["status"] == "MISSING"
+    assert "KVCR tier did not serve" in claims["consumer reused"]["detail"]
+
+
+def test_kvcr_scope_is_matched_exactly_not_by_substring(tmp_path):
+    line = 'vllm:kvcr_duration_seconds_count{result="success",scope="local_deliver",backup_scope="remote_deliver",'
+    line += 'worker_id="w",engine="0"} 1\n'
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text(line)
+
+    with pytest.raises(ValueError, match="did not rise"):
+        dram_guard._remote_deliver(_replay_ctx(tmp_path), "warm", _WHO)
+
+
+def test_unparseable_vllm_line_fails(tmp_path):
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text('vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary" 1.0\n')
+
+    with pytest.raises(ValueError, match="unparseable"):
+        dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+
+
 def test_reordered_label_duplicate_is_rejected(tmp_path):
     (tmp_path / "warm-before.prom").write_text("")
     (tmp_path / "warm-after.prom").write_text(

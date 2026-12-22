@@ -1129,23 +1129,64 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
     }
 
 
-def _canon(labels: str) -> str:
-    """Return a label set in canonical form (pairs sorted), so a reordered label set is the same series."""
-    return "{" + ",".join(f'{k}="{v}"' for k, v in sorted(re.findall(r'(\w+)="([^"]*)"', labels))) + "}"
+_LABEL = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"\s*(?:,|$)')
+_SAMPLE = re.compile(r"^(vllm:[A-Za-z0-9_:]+)(?:\{(.*)\})?[ \t]+(\S+)(?:[ \t]+-?\d+)?[ \t]*$")
+_UNESCAPE = {"\\": "\\", '"': '"', "n": "\n"}
+Labels = tuple[tuple[str, str], ...]
 
 
-def _counter(ctx: DriverContext, artifact: str, name: str, **match: str) -> tuple[str, int]:
+def _parse_labels(body: str) -> Labels:
+    """
+    Parse a Prometheus exposition label body into a sorted tuple of pairs, or raise ValueError.
+
+    Backslash, quote and newline escapes are decoded and commas inside quoted values are kept. A label with an
+    empty value is dropped: Prometheus treats it as absent, so a series differing only by an empty label is the same.
+    """
+    pairs, pos = [], 0
+    while pos < len(body):
+        m = _LABEL.match(body, pos)
+        _require(m is not None, f"unparseable metric labels: {body!r}")
+        assert m is not None
+        value = re.sub(r"\\(.)", lambda e: _UNESCAPE.get(e.group(1), "\\" + e.group(1)), m.group(2))
+        pairs.append((m.group(1), value))
+        pos = m.end()
+    names = [k for k, _ in pairs]
+    _require(len(set(names)) == len(names), f"duplicate label name in {body!r}")
+    return tuple(sorted((k, v) for k, v in pairs if v))
+
+
+def _render(labels: Labels) -> str:
+    return "{" + ",".join(f"{k}={json.dumps(v)}" for k, v in labels) + "}"
+
+
+def _scrape(ctx: DriverContext, artifact: str) -> list[tuple[str, Labels, float]]:
+    """Every vllm: sample of one scrape as (name, canonical labels, value); any line that does not parse fails."""
+    samples = []
+    for line in (ctx.output_dir / artifact).read_text().splitlines():
+        if not line.startswith("vllm:"):
+            continue
+        m = _SAMPLE.match(line)
+        _require(m is not None, f"unparseable metric line in {artifact}: {line[:120]!r}")
+        assert m is not None
+        try:
+            value = float(m.group(3))
+        except ValueError:
+            raise ValueError(f"unparseable metric value in {artifact}: {line[:120]!r}") from None
+        samples.append((m.group(1), _parse_labels(m.group(2) or ""), value))
+    return samples
+
+
+def _counter(ctx: DriverContext, artifact: str, name: str, **match: str) -> tuple[Labels, int]:
     """Return the one vllm:{name} series whose labels include every label in match, and its integer value."""
-    text = (ctx.output_dir / artifact).read_text()
     rows = [
         (labels, value)
-        for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
-        if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
+        for n, labels, value in _scrape(ctx, artifact)
+        if n == f"vllm:{name}" and match.items() <= dict(labels).items()
     ]
     _require(len(rows) == 1, f"expected one {name} {match} series in {artifact}, found {len(rows)}")
-    value = float(rows[0][1])
+    value = rows[0][1]
     _require(value >= 0 and value.is_integer(), f"invalid {name} counter in {artifact}")
-    return _canon(rows[0][0]), int(value)
+    return rows[0][0], int(value)
 
 
 def _delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
@@ -1173,16 +1214,15 @@ def _deltas(ctx: DriverContext, stage: str, who: dict[str, str]) -> dict[str, in
     }
 
 
-def _kvcr_counts(ctx: DriverContext, stage: str, scope: str) -> tuple[dict[str, float], dict[str, float]]:
-    """Each KVCR observation-count series of one scope, keyed by its labels, in the probe's before and after scrapes."""
-    pattern = re.compile(rf'^vllm:kvcr_duration_seconds_count(\{{[^\n]*scope="{scope}"[^\n]*\}})\s+(\S+)$', re.M)
+def _kvcr_counts(ctx: DriverContext, stage: str, scope: str) -> tuple[dict[Labels, float], dict[Labels, float]]:
+    """Each KVCR observation-count series whose scope label is exactly scope, in the probe's two scrapes."""
     scrapes = []
     for edge in ("before", "after"):
-        series: dict[str, float] = {}
-        for labels, value in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()):
-            labels = _canon(labels)
-            _require(labels not in series, f"duplicate {scope} series {labels} in {stage}-{edge}.prom")
-            series[labels] = float(value)
+        series: dict[Labels, float] = {}
+        for name, labels, value in _scrape(ctx, f"{stage}-{edge}.prom"):
+            if name == "vllm:kvcr_duration_seconds_count" and dict(labels).get("scope") == scope:
+                _require(labels not in series, f"duplicate {scope} series {_render(labels)} in {stage}-{edge}.prom")
+                series[labels] = value
         scrapes.append(series)
     return scrapes[0], scrapes[1]
 
@@ -1218,15 +1258,15 @@ def _remote_deliver(ctx: DriverContext, stage: str, who: dict[str, str]) -> str:
     _require(before.keys() <= after.keys(), f"a remote_deliver series disappeared during the {stage} probe")
     moved = {labels: count - before.get(labels, 0) for labels, count in after.items() if count != before.get(labels, 0)}
     _require(
-        list(moved.values()) == [1] and re.search(r'[{,]result="success"[,}]', next(iter(moved))) is not None,
+        list(moved.values()) == [1] and dict(next(iter(moved))).get("result") == "success",
         f"remote_deliver count did not rise by one successful observation during the {stage} probe: {moved}",
     )
     labels = next(iter(moved))
     _require(
-        who.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items(),
-        f"the moved remote_deliver series is not the verified Worker's {who}: {labels}",
+        who.items() <= dict(labels).items(),
+        f"the moved remote_deliver series is not the verified Worker's {who}: {_render(labels)}",
     )
-    return labels
+    return _render(labels)
 
 
 def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
@@ -1238,11 +1278,10 @@ def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
     """
     scrapes = []
     for edge in ("before", "after"):
-        text = (ctx.output_dir / f"{stage}-{edge}.prom").read_text()
         found = [
-            (_canon(labels), float(value))
-            for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
-            if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
+            (labels, value)
+            for n, labels, value in _scrape(ctx, f"{stage}-{edge}.prom")
+            if n == f"vllm:{name}" and match.items() <= dict(labels).items()
         ]
         rows = dict(found)
         _require(len(rows) == len(found), f"duplicate {name} {match} series in {stage}-{edge}.prom")
