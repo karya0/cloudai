@@ -1233,11 +1233,13 @@ def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
     scrapes = []
     for edge in ("before", "after"):
         text = (ctx.output_dir / f"{stage}-{edge}.prom").read_text()
-        rows = {
-            labels: float(value)
+        found = [
+            (labels, float(value))
             for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
             if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
-        }
+        ]
+        rows = dict(found)
+        _require(len(rows) == len(found), f"duplicate {name} {match} series in {stage}-{edge}.prom")
         scrapes.append(rows)
     before, after = scrapes
     deltas = [value - before.get(labels, 0.0) for labels, value in after.items()]

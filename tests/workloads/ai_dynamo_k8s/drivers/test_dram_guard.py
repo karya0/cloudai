@@ -848,6 +848,15 @@ def test_tier_delta_pairs_by_full_label_set(tmp_path, before, after, delta):
     assert got == delta
 
 
+def test_tier_delta_rejects_duplicate_full_label_series(tmp_path):
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text(_primary(0, "1.0") + _primary(0, "2.0"))
+    ctx = _replay_ctx(tmp_path)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        dram_guard._tier_delta(ctx, "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+
+
 _RD = 'vllm:kvcr_duration_seconds_count{{result="{}",scope="remote_deliver",worker_id="w",engine="0"}} {}'
 _WHO = {"worker_id": "w", "engine": "0"}
 
