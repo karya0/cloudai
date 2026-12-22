@@ -486,6 +486,7 @@ _NOT_FOUND_7_9 = "status=FAILED reason=None failures={7: 'not_found', 9: 'not_fo
         (_NOT_FOUND_7_9.replace("9: ", "8: "), "error-later"),  # a key outside the sent set
         (_NOT_FOUND_7_9.replace("9: 'not_found'", "9: 'protected'"), "error-later"),
         (_NOT_FOUND_7_9.replace("reason=None", "reason=protected"), "error-later"),
+        (_NOT_FOUND_7_9.replace("reason=None", "reason=timeout"), "error-later"),
         ("status=FAILED reason=None failures=None message_id=m", "error-later"),
     ],
 )
@@ -536,7 +537,7 @@ def _fixture(path):
     return text
 
 
-def _replay(monkeypatch, tmp_path, edits=None):
+def _replay(monkeypatch, tmp_path, edits=None, errors=None):
     """
     Drive run() with _exec, _same, _log, _producer and _hashes mocked, over the real r35 and r2 rows.
 
@@ -600,6 +601,8 @@ def _replay(monkeypatch, tmp_path, edits=None):
     try:
         dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
     except RuntimeError as error:
+        if errors is not None:
+            errors.append(str(error))
         # A MISSING Guard served or consumer reused claim leaves pair 0 invalid, which fails the run after scoring.
         assert "pair 0 invalid: Guard served" in str(error)
     _assert_nothing_deleted(ctx)
@@ -659,6 +662,21 @@ def test_mocked_replay_scores_four_claims(monkeypatch, tmp_path):
 
 def _drop(marker):
     return lambda text: "\n".join(line for line in text.splitlines() if marker not in line)
+
+
+@pytest.mark.parametrize(
+    ("key", "edit"),
+    [("main@worker", _drop("remote_hint_admitted")), ("warm-after.prom", _drop('scope="remote_deliver"'))],
+)
+def test_pairs_1_run_with_a_missing_claim_raises(monkeypatch, tmp_path, key, edit):
+    # Real scoring path (no _pair_valid or _claims mocks), pairs=1: the first edit leaves Guard served MISSING, the
+    # second leaves consumer reused MISSING. The run must raise, not finish cleanly.
+    errors = []
+    _, claims = _replay(monkeypatch, tmp_path, {key: edit}, errors)
+
+    assert "MISSING" in {c["status"] for c in claims.values() if c["claim"] in ("Guard served", "consumer reused")}
+    assert len(errors) == 1 and "pair 0 invalid: Guard served" in errors[0]
+    assert json.loads((tmp_path / "dram-guard-result.json").read_text())["workflow"] == "stopped"
 
 
 def test_mocked_replay_without_a_guard_hint_records_missing(monkeypatch, tmp_path):
@@ -1342,6 +1360,7 @@ def test_pairs_reclear_before_each_warm_read_and_stop_on_an_invalid_pair(monkeyp
     assert [r["valid"] for r in result["requests"]] == [True, True, True, True, False, False]
     assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (2, 2, 4)
     assert result["pairs_stopped"].startswith("pair 2: ValueError")
+    assert result["workflow"] == "stopped"
     latency = json.loads((tmp_path / "four-claims.json").read_text())[3]
     assert latency["status"] == "MISSING" and latency["detail"]["paired_ttft_diff_ms"]["n"] == 2
 

@@ -909,8 +909,8 @@ def _invalidate_result(log: str, message_id: str, absent_ok: set[int] | None = N
     """
     Return the Worker's kv.invalidate result line, None while absent; raise unless COMPLETED and unprotected.
 
-    With absent_ok (pairs >= 1 only), FAILED is also clean when every failure is 'not_found' for a hash in absent_ok:
-    pair 0's invalidate already removed the Worker's records of those blocks.
+    With absent_ok (pair index >= 1 only), FAILED with no action-level reason is also clean when every failure is
+    'not_found' for a hash in absent_ok: pair 0's invalidate already removed the Worker's records of those blocks.
     """
     lines = [line for line in _ANSI.sub("", log).splitlines() if "KV hint result; " in line]
     rows = [(line, _fields(line, "KV hint result; ")) for line in lines]
@@ -919,7 +919,12 @@ def _invalidate_result(log: str, message_id: str, absent_ok: set[int] | None = N
         return None
     line, row = _only(matches, "kv.invalidate result")
     completed = row.get("status") == "COMPLETED" and row.get("failures") == "None"
-    absent = absent_ok is not None and row.get("status") == "FAILED" and _only_not_found(line, absent_ok)
+    absent = (
+        absent_ok is not None
+        and row.get("status") == "FAILED"
+        and row.get("reason") in (None, "None")
+        and _only_not_found(line, absent_ok)
+    )
     if row.get("action_type") != "kv.invalidate" or not (completed or absent) or "protected" in line.lower():
         raise RuntimeError("kv.invalidate did not complete cleanly on the Worker.")
     return line
@@ -1660,7 +1665,7 @@ def _later_pairs(
     Each later pair repeats pair 0's clear and invalidate before its warm read. The clear empties the GPU prefix cache
     the previous warm read filled; the Guard-served read does not re-create the Worker's records of the seeded blocks,
     which pair 0's invalidate removed, so a later invalidate answers FAILED with every hash not_found, accepted for
-    pairs >= 1 only. Each pair is validated from its own scrapes; a failure stops the loop but keeps pair 0's proofs.
+    pair index >= 1 only. Each pair is validated on its own scrapes; a failure stops the loop, keeping pair 0's proofs.
     """
     valid: set[int] = set()
     for pair in range(1, args.pairs):
@@ -1813,11 +1818,13 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
     if args.pairs > 1:
         claims[3] = _latency_claim(summary, [f"{p['stage']}-response.json" for p in probes])
     _save(ctx, "four-claims.json", claims)
+    clean = stopped is None and summary["n_failed"] == 0 and invalid_0 is None and len(valid) == args.pairs
+    workflow = "completed" if clean else "stopped"
     _save(
         ctx,
         "dram-guard-result.json",
         {
-            "workflow": "completed",
+            "workflow": workflow,
             "seeded_blocks": len(hashes),
             "http_elapsed_ms": elapsed,
             "guard_kv_producer": "guard-kv-producer.json",
