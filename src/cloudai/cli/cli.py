@@ -367,17 +367,24 @@ def _same_file(a: Path, b: Path) -> bool:
     return a.resolve() == b.resolve()
 
 
-def _log_file_is_index(log_file: str | Path, index: Path | None, what: str) -> Path:
-    """Return the log path as logging.FileHandler will open it (os.path.abspath, so ".." collapses lexically before any
-    symlink), refusing with a usage error when it is, or cannot be shown not to be, the index file."""
+def _index_paths(index: Path | None) -> list[Path]:
+    """Every run-index path a log file must never name: the explicit --index, the env-configured one, the built-in one."""
     from cloudai.systems.kubernetes import dgd_runs
 
+    paths = [index, dgd_runs.index_path(), Path(dgd_runs.DEFAULT_INDEX).expanduser()]
+    return [Path(os.path.abspath(p)) for p in paths if p is not None]
+
+
+def _log_file_is_index(log_file: str | Path, index: Path | None, what: str) -> Path:
+    """Return the log path as logging.FileHandler will open it (os.path.abspath, so ".." collapses lexically before any
+    symlink), refusing with a usage error when it is, or cannot be shown not to be, any index path (_index_paths).
+
+    Called wherever a log handler can open in mode "w": main() for every subcommand but reap-dgds, reap-dgds itself."""
     try:
-        index = index or dgd_runs.index_path()
         normalized = Path(os.path.abspath(log_file))
-        aliased = _same_file(normalized, index)
+        aliased = any(_same_file(normalized, p) for p in _index_paths(index))
     except (OSError, RuntimeError) as exc:
-        raise click.UsageError(f"cannot compare {what} {log_file} with the index {index}: {exc}") from exc
+        raise click.UsageError(f"cannot compare {what} {log_file} with the index: {exc}") from exc
     if aliased:
         raise click.UsageError(f"{what} must not be the --index file")
     return normalized
@@ -480,8 +487,6 @@ def reap_dgds(
         root_log_file = click.get_current_context().find_root().params.get("log_file")
         if root_log_file:
             _log_file_is_index(root_log_file, index, "the top-level --log-file")
-            # main() skips its default-index check for reap-dgds, so make it here too.
-            _log_file_is_index(root_log_file, None, "the top-level --log-file")
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done is not None:

@@ -782,6 +782,33 @@ class TestDeadlineReap:
         assert result.exit_code == 2 and "must not be the --index" in result.output
         assert default.read_bytes() == before
 
+    @pytest.mark.parametrize("cmd", ["reap-dgds", "run"])
+    @pytest.mark.parametrize("with_index", [False, True])
+    @pytest.mark.parametrize("env_set", [False, True])
+    @pytest.mark.parametrize("log_kind", ["builtin", "env", "explicit"])
+    def test_root_log_file_never_aliases_any_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_kind: str, env_set: bool, with_index: bool, cmd: str
+    ) -> None:
+        if (log_kind == "env" and not env_set) or (log_kind == "explicit" and not (with_index and cmd == "reap-dgds")):
+            pytest.skip("combination does not exist")
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        paths = {"builtin": home / ".cloudai" / "dgd-runs.jsonl", "env": tmp_path / "env.jsonl"}
+        paths["explicit"] = tmp_path / "explicit.jsonl"
+        if env_set:
+            monkeypatch.setenv(dgd_runs.INDEX_ENV, str(paths["env"]))
+        else:
+            monkeypatch.delenv(dgd_runs.INDEX_ENV)
+        for path in paths.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"keep\n")
+        args = ["--log-file", str(paths[log_kind]), cmd]
+        if with_index and cmd == "reap-dgds":
+            args += ["--index", str(paths["explicit"]), "--uid", "missing"]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2 and "must not be the --index" in result.output, result.output
+        assert all(path.read_bytes() == b"keep\n" for path in paths.values())
+
     def test_index_path_error_is_a_usage_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(dgd_runs.INDEX_ENV, "~nosuchuser-xyz/index.jsonl")
         result = CliRunner().invoke(main, ["--log-file", str(tmp_path / "x.log"), "run"])
