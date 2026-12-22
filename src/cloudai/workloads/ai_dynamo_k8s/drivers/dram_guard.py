@@ -1224,19 +1224,28 @@ def _remote_deliver(ctx: DriverContext, stage: str, who: dict[str, str]) -> str:
 
 
 def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
-    """Return the delta of one vllm:{name} series over a probe; a series absent from a scrape counts as 0."""
-    values = []
+    """
+    Return the delta of one vllm:{name} series set over a probe, pairing before and after by the FULL label set.
+
+    A series only in the after scrape is a first observation (its value is its delta); a series only in the before
+    scrape is never subtracted from another series, so a disappearance cannot hide a hit that appears elsewhere.
+    """
+    scrapes = []
     for edge in ("before", "after"):
         text = (ctx.output_dir / f"{stage}-{edge}.prom").read_text()
-        rows = [
-            float(value)
+        rows = {
+            labels: float(value)
             for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
             if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
-        ]
-        _require(len(rows) <= 1, f"expected at most one {name} {match} series in {stage}-{edge}.prom")
-        values.append(rows[0] if rows else 0.0)
-    _require(0 <= values[0] <= values[1] and values[1].is_integer(), f"invalid {name} {match} counters in {stage}")
-    return int(values[1] - values[0])
+        }
+        scrapes.append(rows)
+    before, after = scrapes
+    deltas = [value - before.get(labels, 0.0) for labels, value in after.items()]
+    _require(
+        all(d >= 0 and d.is_integer() and value >= 0 for d, value in zip(deltas, after.values(), strict=True)),
+        f"invalid {name} {match} counters in {stage}",
+    )
+    return int(sum(deltas))
 
 
 _FINISH_REASONS = ("stop", "length", "abort", "error", "repetition")

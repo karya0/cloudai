@@ -812,6 +812,42 @@ def test_consumer_reused_and_guard_served_need_their_joins(monkeypatch, tmp_path
     assert reason in claims[failed]["detail"]
 
 
+def _primary(model, value):
+    # "model" is not part of the Worker's identity, so both series match the check yet differ as label sets.
+    labels = f'engine="0",model="m{model}",tier="0:primary",worker_id="{_R35_WORKER:x}"'
+    return f"vllm:kv_offload_tiering_chunk_hits_total{{{labels}}} {value}\n"
+
+
+def test_primary_series_swap_at_same_value_is_still_a_primary_hit(monkeypatch, tmp_path):
+    # A primary series disappears while another appears at the same value: a label-less subtraction reads 0.
+    edits = {
+        "warm-before.prom": lambda t: t + _primary(0, "1.0"),
+        "warm-after.prom": lambda t: t + _primary(1, "1.0"),
+    }
+    _, claims = _replay(monkeypatch, tmp_path, edits)
+
+    assert claims["consumer reused"]["status"] == "MISSING"
+    assert "primary tier" in claims["consumer reused"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "delta"),
+    [
+        ([], [(0, 2)], 2),  # after-only: a first observation
+        ([(0, 1)], [(1, 1)], 1),  # swap: the vanished series is not subtracted from the new one
+        ([(0, 1)], [(0, 3)], 2),  # paired by full label set
+        ([(0, 1)], [], 0),
+    ],
+)
+def test_tier_delta_pairs_by_full_label_set(tmp_path, before, after, delta):
+    for edge, series in (("before", before), ("after", after)):
+        (tmp_path / f"warm-{edge}.prom").write_text("".join(_primary(e, f"{v}.0") for e, v in series))
+    ctx = _replay_ctx(tmp_path)
+
+    got = dram_guard._tier_delta(ctx, "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+    assert got == delta
+
+
 _RD = 'vllm:kvcr_duration_seconds_count{{result="{}",scope="remote_deliver",worker_id="w",engine="0"}} {}'
 _WHO = {"worker_id": "w", "engine": "0"}
 
