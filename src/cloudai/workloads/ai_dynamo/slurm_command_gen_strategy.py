@@ -265,44 +265,15 @@ class AIDynamoSlurmCommandGenStrategy(SlurmCommandGenStrategy):
         self._validate_multinode_worker("decode", dynamo.decode_worker)
 
     def _render_aiperf_args(self, args: dict[str, Any]) -> str:
-        parts: list[str] = []
-        for key, value in args.items():
-            if value is None or value is False:
-                continue
-            if isinstance(value, list | dict):
-                raise ValueError(
-                    f"AIPerf argument {key!r} must be a scalar value. "
-                    "Use a string with AIPerf CLI syntax for multi-value arguments."
-                )
-
-            parts.append(f"--{key}")
-            if value is True:
-                continue
-
-            parts.append(shlex.quote(str(value)))
-        return " ".join(parts)
+        return shlex.join(AIPerf.render_args(args))
 
     def _runtime_result_path(self, path: str) -> str:
         if Path(path).is_absolute():
             return path
         return f"{self.CONTAINER_MOUNT_OUTPUT}/{path}"
 
-    def _aiperf_phase_args(self, resolved_phase: AIPerf, artifact_dir: str) -> dict[str, Any]:
-        args: dict[str, Any] = {
-            "model": self.td.cmd_args.dynamo.model,
-            "endpoint-type": "chat",
-            "streaming": True,
-        }
-        args.update(resolved_phase.args.model_dump(by_alias=True, exclude_none=True))
-        args["artifact-dir"] = artifact_dir
-
-        if "server-metrics" not in args and "no-server-metrics" not in args:
-            args["no-server-metrics"] = True
-
-        return args
-
     def _render_aiperf_phase_args(self, resolved_phase: AIPerf, artifact_dir: str) -> str:
-        args = self._aiperf_phase_args(resolved_phase, artifact_dir)
+        args = self.td.cmd_args.aiperf_profile_args(resolved_phase, artifact_dir)
         url = args.pop("url", None)
         server_metrics_auto = args.get("server-metrics") == "auto"
         if server_metrics_auto:
