@@ -496,6 +496,16 @@ class AIDynamoCmdArgs(CmdArgs):
         description="AI Dynamo Git commit, tag, or branch.",
     )
     docker_image_url: str
+    dgd_template: Path | None = Field(
+        default=None,
+        description="Kubernetes only: DynamoGraphDeployment YAML to deploy instead of the generated graph.",
+    )
+    dgd_name: str | None = Field(
+        default=None,
+        max_length=63,
+        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        description="Name for the graph created from `dgd_template`; defaults to the name in the template.",
+    )
     startup_cmd: str | None = None
     startup_cmd_docker_image: str | None = None
     storage_cache_dir: Optional[str | list[str]] = Field(default="/tmp", serialization_alias="storage_cache_dir")
@@ -535,6 +545,12 @@ class AIDynamoCmdArgs(CmdArgs):
     @property
     def workloads_list(self) -> list[str]:
         return [w.strip() for w in self.workloads.split(",")]
+
+    @model_validator(mode="after")
+    def validate_dgd_name(self) -> "AIDynamoCmdArgs":
+        if self.dgd_name is not None and self.dgd_template is None:
+            raise ValueError("dgd_name requires dgd_template")
+        return self
 
     @model_validator(mode="after")
     def validate_aiperf_phases(self) -> "AIDynamoCmdArgs":
@@ -739,6 +755,8 @@ class AIDynamoTestDefinition(TestDefinition, inference_report.InferenceReportPro
     def inference_role_configs(
         self, tr: TestRun, gpus_per_node: int | None
     ) -> tuple[inference_report.InferenceRoleConfig | None, inference_report.InferenceRoleConfig | None, bool | None]:
+        if self.cmd_args.dgd_template is not None:
+            return None, None, None  # The template, not the worker configs, defines the roles.
         prefill = self.cmd_args.dynamo.prefill_worker
         decode = self.cmd_args.dynamo.decode_worker
         shared_nodes = None
@@ -848,7 +866,7 @@ class AIDynamoTestDefinition(TestDefinition, inference_report.InferenceReportPro
 
     def inference_reports(self, system: System, tr: TestRun) -> list[inference_report.InferenceReport]:
         reports = []
-        gpus_per_node = getattr(system, "gpus_per_node", None)
+        gpus_per_node = getattr(system, "gpus_per_node", None) if self.cmd_args.dgd_template is None else None
         allocated_gpus = tr.nnodes * gpus_per_node if gpus_per_node else None
         accuracy = parse_aiperf_accuracy(tr.output_path) if self.cmd_args.aiperf_accuracy else None
         visible_gpus = self.extra_env_vars.get("CUDA_VISIBLE_DEVICES")

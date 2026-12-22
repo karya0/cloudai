@@ -85,6 +85,9 @@ class AIDynamoReportGenerationStrategy(ReportGenerationStrategy):
 
     def used_gpus_count(self) -> int:
         """Match the GPU accounting used when AI Dynamo produces its result CSV."""
+        tdef = self.test_run.test
+        if isinstance(tdef, AIDynamoTestDefinition) and tdef.cmd_args.dgd_template is not None:
+            return 0  # The template, not the system, sets the GPUs, so the count is unknown.
         return max(1, self.test_run.nnodes * (getattr(self.system, "gpus_per_node", 1) or 1))
 
     def parse_accuracy(self) -> float | None:

@@ -14,8 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import cloudai.core
 import cloudai.report_generator.comparison_report
+from cloudai.systems.kubernetes import KubernetesSystem
 from cloudai.systems.slurm import SlurmSystem
 from cloudai.workloads.ai_dynamo import (
     AIDynamoArgs,
@@ -89,3 +92,48 @@ def test_ai_dynamo_comparison_report_generates_html(slurm_system: SlurmSystem) -
 
     assert (slurm_system.output_path / "ai_dynamo_comparison.html").exists()
     assert (slurm_system.output_path / "ai_dynamo_comparison_v2.html").exists()
+
+
+def test_ai_dynamo_comparison_report_omits_tps_per_gpu_for_a_template_graph(k8s_system: KubernetesSystem) -> None:
+    test = AIDynamoTestDefinition(
+        name="ai-dynamo",
+        description="AI Dynamo benchmark",
+        test_template_name="AIDynamo",
+        cmd_args=AIDynamoCmdArgs(
+            docker_image_url="nvcr.io/nvidia/ai-dynamo/vllm-runtime:latest",
+            dgd_template=Path("graph.yaml"),
+            workloads="aiperf.sh",
+            dynamo=AIDynamoArgs(),
+            aiperf=AIPerf.model_validate({"args": {"concurrency": 4}}),
+        ),
+    )
+    tr = cloudai.core.TestRun(name="ai-dynamo", test=test, num_nodes=1, nodes=[])
+    run_dir = k8s_system.output_path / tr.name / "0"
+    run_dir.mkdir(parents=True)
+    (run_dir / "aiperf_report.csv").write_text(
+        "Metric,avg\n"
+        "Inter Token Latency (ms),2.83\n"
+        "Time to First Token (ms),49.87\n"
+        "\n"
+        "Metric,Value\n"
+        "Output Token Throughput (tokens/sec),595.68\n",
+        encoding="utf-8",
+    )
+    report = AIDynamoComparisonReport(
+        k8s_system,
+        cloudai.core.TestScenario(name="ai-dynamo-comparison", test_runs=[tr]),
+        k8s_system.output_path,
+        cloudai.report_generator.comparison_report.ComparisonReportConfig(enable=True),
+    )
+
+    report.generate()
+
+    assert k8s_system.gpus_per_node == 8
+    result_df = report.extract_data_as_df(report.trs[0])
+    values = dict(zip(result_df["metric"], result_df["value"], strict=True))
+    assert values["Throughput"] == 595.68
+    assert values["TPS/GPU"] == "n/a"
+    for name in ("ai_dynamo_comparison.html", "ai_dynamo_comparison_v2.html"):
+        html = (k8s_system.output_path / name).read_text(encoding="utf-8")
+        assert "595.68" in html
+        assert "74.46" not in html  # 595.68 / 8
