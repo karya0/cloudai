@@ -93,6 +93,7 @@ class AIDynamoKubernetesJsonGenStrategy(JsonGenStrategy):
 
     def gen_json(self) -> Dict[Any, Any]:
         td = cast(AIDynamoTestDefinition, self.test_run.test)
+        self._reject_unsupported_aiperf_options(td.cmd_args)
         if td.cmd_args.dgd_template is not None:
             deployment = self._render_dgd_template(td.cmd_args.dgd_template, td.cmd_args)
         else:
@@ -102,6 +103,22 @@ class AIDynamoKubernetesJsonGenStrategy(JsonGenStrategy):
             yaml.safe_dump(deployment, f)
 
         return deployment
+
+    @staticmethod
+    def _reject_unsupported_aiperf_options(args: AIDynamoCmdArgs) -> None:
+        options: dict[str, Any] = {"aiperf_accuracy": args.aiperf_accuracy}
+        if "aiperf.sh" in args.workloads_list:
+            artifact_dir = args.aiperf.artifact_dir_name
+            options |= {
+                "aiperf_phases": args.aiperf_phases,
+                "aiperf.setup_cmd": args.aiperf.setup_cmd,
+                'aiperf.args server-metrics = "auto"': args.aiperf.args.model_dump().get("server-metrics") == "auto",
+                f"aiperf.artifact_dir_name = {artifact_dir!r} (must be a plain directory name)": (
+                    artifact_dir in {"", ".", ".."} or "/" in artifact_dir
+                ),
+            }
+        if unsupported := [name for name, value in options.items() if value]:
+            raise ValueError(f"Not supported on Kubernetes: {', '.join(unsupported)}")
 
     def _render_dgd_template(self, template: Path, args: AIDynamoCmdArgs) -> dict[str, Any]:  # noqa: C901
         """Load the template and set its name and, in every worker, the image and model; the rest is kept as is."""
