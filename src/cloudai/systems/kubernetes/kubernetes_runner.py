@@ -23,8 +23,26 @@ from .kubernetes_job import KubernetesJob
 from .kubernetes_system import KubernetesSystem
 
 
+def _uses_dgd_template(tr: TestRun) -> bool:
+    return getattr(tr.test.cmd_args, "dgd_template", None) is not None
+
+
 class KubernetesRunner(BaseRunner):
     """Implementation of the Runner for a system using Kubernetes."""
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException:
+            # Do not leave a graph holding GPUs, whatever ended the run.
+            for job in self.jobs:
+                k_job = cast(KubernetesJob, job)
+                if k_job.uid:
+                    try:
+                        cast(KubernetesSystem, self.system).delete_tracked_dgd(k_job)
+                    except Exception:
+                        logging.exception(f"Failed to delete DynamoGraphDeployment '{k_job.name}' (UID {k_job.uid})")
+            raise
 
     def _submit_test(self, tr: TestRun) -> KubernetesJob:
         logging.info(f"Running test: {tr.name}")
@@ -34,11 +52,16 @@ class KubernetesRunner(BaseRunner):
         job_kind = job_spec.get("kind", "").lower()
         logging.debug(f"Generated JSON string for test {tr.name}: {job_spec}")
 
+        uid = None
         if self.mode == "run":
             k8s_system: KubernetesSystem = cast(KubernetesSystem, self.system)
-            job_name = k8s_system.create_job(job_spec)
+            if _uses_dgd_template(tr):
+                job_name = job_spec["metadata"]["name"]
+                uid = k8s_system.create_tracked_dgd(job_spec)
+            else:
+                job_name = k8s_system.create_job(job_spec)
 
-        job = KubernetesJob(tr, id=job_name, name=job_name, kind=job_kind)
+        job = KubernetesJob(tr, id=job_name, name=job_name, kind=job_kind, uid=uid)
 
         return job
 
@@ -49,14 +72,14 @@ class KubernetesRunner(BaseRunner):
     def on_job_completion(self, job: BaseJob) -> None:
         k8s_system: KubernetesSystem = cast(KubernetesSystem, self.system)
         k_job = cast(KubernetesJob, job)
-        if k_job.kind == "dynamographdeployment":
+        if _uses_dgd_template(k_job.test_run):
+            if self.mode == "run":
+                k8s_system.delete_tracked_dgd(k_job)
+        elif k_job.kind == "dynamographdeployment":
             k8s_system._delete_dynamo_graph_deployment(k_job.name)
         else:
             k8s_system.store_logs_for_job(k_job.name, k_job.test_run.output_path)
             k8s_system.delete_job(k_job.name, k_job.kind)
 
     def kill_job(self, job: BaseJob) -> None:
-        k8s_system: KubernetesSystem = cast(KubernetesSystem, self.system)
-        k_job = cast(KubernetesJob, job)
-        k8s_system.store_logs_for_job(k_job.name, k_job.test_run.output_path)
-        k8s_system.delete_job(k_job.name, k_job.kind)
+        self.system.kill(job)
