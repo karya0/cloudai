@@ -49,7 +49,7 @@ With `kube_context` set, `kube_config_path` must name an existing file; CloudAI 
 
 | Example | Cluster prerequisite | CloudAI submits |
 | --- | --- | --- |
-| [Dynamo inference](/workloads/ai-dynamo#dynamo-kubernetes) | Dynamo operator and platform services | `DynamoGraphDeployment` (`nvidia.com/v1alpha1`) |
+| [Dynamo inference](/workloads/ai-dynamo#dynamo-kubernetes) | Dynamo operator and platform services | `DynamoGraphDeployment` (`nvidia.com/v1alpha1`, or `nvidia.com/v1beta1` from a template) |
 | [NCCL all-reduce](/workloads/nccl#nccl-kubernetes) | Kubeflow MPI Operator | `MPIJob` (`kubeflow.org/v2beta1`) |
 
 Sleep also supports Kubernetes for scheduling checks. See [Workload and system support](/reference/workload-support) for the complete matrix.
