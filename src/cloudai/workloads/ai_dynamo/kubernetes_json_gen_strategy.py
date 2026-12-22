@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from typing import Any, Dict, cast
 
 import yaml
@@ -21,7 +22,7 @@ import yaml
 from cloudai.core import JsonGenStrategy
 from cloudai.systems.kubernetes import KubernetesSystem
 
-from .ai_dynamo import AIDynamoTestDefinition, WorkerBaseArgs, WorkerConfig
+from .ai_dynamo import AIDynamoCmdArgs, AIDynamoTestDefinition, WorkerBaseArgs, WorkerConfig
 
 
 class AIDynamoKubernetesJsonGenStrategy(JsonGenStrategy):
@@ -92,6 +93,52 @@ class AIDynamoKubernetesJsonGenStrategy(JsonGenStrategy):
 
     def gen_json(self) -> Dict[Any, Any]:
         td = cast(AIDynamoTestDefinition, self.test_run.test)
+        if td.cmd_args.dgd_template is not None:
+            deployment = self._render_dgd_template(td.cmd_args.dgd_template, td.cmd_args)
+        else:
+            deployment = self._gen_deployment(td)
+
+        with (self.test_run.output_path / self.DEPLOYMENT_FILE_NAME).open("w") as f:
+            yaml.safe_dump(deployment, f)
+
+        return deployment
+
+    def _render_dgd_template(self, template: Path, args: AIDynamoCmdArgs) -> dict[str, Any]:
+        """Load the template and set its name and, in every worker, the image and model; the rest is kept as is."""
+        if self.test_run.iterations > 1 or self.test_run.step > 0:
+            raise ValueError(
+                "dgd_template supports neither iterations nor DSE: the previous graph may still hold the name."
+            )
+
+        deployment = yaml.safe_load(template.read_text())
+        expected = {"apiVersion": "nvidia.com/v1beta1", "kind": "DynamoGraphDeployment"}
+        if not isinstance(deployment, dict) or not expected.items() <= deployment.items():
+            raise ValueError(f"{template} must contain one nvidia.com/v1beta1 DynamoGraphDeployment")
+
+        metadata = deployment.setdefault("metadata", {})
+        if args.dgd_name:
+            metadata["name"] = args.dgd_name
+        if not metadata.get("name"):
+            raise ValueError(f"{template} has no metadata.name; set it or cmd_args.dgd_name")
+
+        components = deployment.get("spec", {}).get("components", [])
+        workers = [c for c in components if c.get("type") in {"worker", "prefill", "decode"}]
+        if not workers:
+            raise ValueError(f"{template} has no worker, prefill or decode component")
+        for worker in workers:
+            containers = worker.get("podTemplate", {}).get("spec", {}).get("containers", [])
+            main = next((c for c in containers if c.get("name") == "main"), None)
+            if main is None:
+                raise ValueError(f"{template}: component {worker.get('name')!r} has no 'main' container")
+            main["image"] = args.docker_image_url
+            container_args = main.get("args", [])
+            for i, arg in enumerate(container_args[:-1]):
+                if arg == "--model":
+                    container_args[i + 1] = args.dynamo.model
+
+        return deployment
+
+    def _gen_deployment(self, td: AIDynamoTestDefinition) -> dict[str, Any]:
         k8s_system = cast(KubernetesSystem, self.system)
         cni_networks = k8s_system.resolve_cni_networks()
 
@@ -108,9 +155,6 @@ class AIDynamoKubernetesJsonGenStrategy(JsonGenStrategy):
         }
         if td.cmd_args.dynamo.prefill_worker.is_enabled:
             deployment["spec"]["services"]["prefill"] = self.gen_prefill_dict(cni_networks)
-
-        with (self.test_run.output_path / self.DEPLOYMENT_FILE_NAME).open("w") as f:
-            yaml.safe_dump(deployment, f)
 
         return deployment
 

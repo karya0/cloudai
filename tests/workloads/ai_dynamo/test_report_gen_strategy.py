@@ -24,6 +24,7 @@ import cloudai.report_generator.inference_report as inference_report
 import cloudai.util
 from cloudai import TestRun
 from cloudai.core import METRIC_ERROR
+from cloudai.systems.kubernetes import KubernetesSystem
 from cloudai.systems.slurm.slurm_system import SlurmSystem
 from cloudai.workloads.ai_dynamo import (
     AIDynamoArgs,
@@ -676,6 +677,19 @@ def test_inference_reports(
         )
     assert test.inference_reports(slurm_system, tr) == expected
     assert test.metric_observations(slurm_system, tr) == [obs for report in expected for obs in report.observations]
+
+
+def test_inference_reports_do_not_describe_a_template_graph(k8s_system: KubernetesSystem, tmp_path: Path) -> None:
+    definition = cloudai.util.deep_merge(INFERENCE_DEFINITION, {"cmd_args": {"dgd_template": "graph.yaml"}})
+    definition["cmd_args"]["aiperf_phases"] = None
+    test = AIDynamoTestDefinition.model_validate(definition)
+    (tmp_path / "aiperf_report.csv").write_text(get_aiperf_csv_content())
+
+    (report,) = test.inference_reports(k8s_system, TestRun("inference", test, 1, [], output_path=tmp_path))
+
+    assert report.config.model == "example/model"
+    assert (report.config.prefill, report.config.decode, report.config.shared_nodes) == (None, None, None)
+    assert (report.config.serving_gpu_count, report.config.allocated_gpu_count) == (None, None)
 
 
 @pytest.mark.parametrize("cmd_args", [{}, {"dynamo_version": "configured-version"}])
