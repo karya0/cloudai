@@ -210,3 +210,19 @@ def test_generated_graph_is_still_replaced_and_deleted_by_name(
     assert [c.args[0] for c in mock_run.call_args_list] == [delete, delete]
     assert dgd_api.create_namespaced_custom_object.call_args.kwargs["version"] == "v1alpha1"
     dgd_api.delete_namespaced_custom_object.assert_not_called()
+
+
+def test_malformed_aiperf_arguments_are_refused_before_create(
+    k8s_system: KubernetesSystem, dgd_api: Mock, tmp_path: Path
+) -> None:
+    runner = make_runner(k8s_system, tmp_path, workloads="aiperf.sh", aiperf={"extra_args": '--name "a b'})
+
+    with (
+        patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+        patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="frontend"),
+        patch("subprocess.run", return_value=Mock(returncode=0)),
+        pytest.raises(ValueError, match="No closing quotation"),
+    ):
+        runner.run()
+
+    dgd_api.create_namespaced_custom_object.assert_not_called()
