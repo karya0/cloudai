@@ -434,3 +434,143 @@ class TestKubeContext:
             )
             with pytest.raises(FileNotFoundError, match="missing-kubeconfig"):
                 self.make_system(tmp_path, missing, "ctx-b")
+
+
+class TestTrackedDynamoGraph:
+    """A DynamoGraphDeployment identified by name and UID."""
+
+    READY: ClassVar[list[dict]] = [{"type": "Ready", "status": "True"}]
+    PODS_READY = "NAME READY STATUS\nany-name 1/1 Running"
+
+    @pytest.fixture
+    def dgd_api(self, k8s_system: KubernetesSystem) -> Mock:
+        api = Mock()
+        k8s_system._custom_objects_api = api
+        return api
+
+    @pytest.fixture
+    def tracked_job(self, k8s_dynamo_job: KubernetesJob) -> KubernetesJob:
+        k8s_dynamo_job.uid = "uid-1"
+        k8s_dynamo_job.test_run.output_path.mkdir(parents=True)
+        return k8s_dynamo_job
+
+    @staticmethod
+    def graph(conditions: list[dict], **metadata: str) -> dict:
+        return {
+            "metadata": {"name": "k8s-dynamo-job", "uid": "uid-1", **metadata},
+            "status": {"conditions": conditions},
+        }
+
+    def test_create_returns_uid(self, k8s_system: KubernetesSystem, dgd_api: Mock) -> None:
+        dgd_api.create_namespaced_custom_object.return_value = self.graph([])
+        spec = {"metadata": {"name": "k8s-dynamo-job"}}
+
+        with patch("subprocess.run") as mock_run:
+            assert k8s_system.create_tracked_dgd(spec) == "uid-1"
+
+        mock_run.assert_not_called()
+        dgd_api.create_namespaced_custom_object.assert_called_once_with(
+            group="nvidia.com",
+            version="v1beta1",
+            namespace="test-namespace",
+            plural="dynamographdeployments",
+            body=spec,
+        )
+
+    def test_create_conflict_leaves_the_existing_graph(self, k8s_system: KubernetesSystem, dgd_api: Mock) -> None:
+        dgd_api.create_namespaced_custom_object.side_effect = client.ApiException(status=409)
+
+        with patch("subprocess.run") as mock_run, pytest.raises(client.ApiException) as exc_info:
+            k8s_system.create_tracked_dgd({"metadata": {"name": "k8s-dynamo-job"}})
+
+        assert exc_info.value.status == 409
+        mock_run.assert_not_called()
+        dgd_api.delete_namespaced_custom_object.assert_not_called()
+
+    def test_kill_deletes_by_uid(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
+        k8s_system._genai_perf_completed = True
+
+        with patch("subprocess.run") as mock_run:
+            k8s_system.kill(tracked_job)
+
+        mock_run.assert_not_called()
+        dgd_api.delete_namespaced_custom_object.assert_called_once_with(
+            group="nvidia.com",
+            version="v1beta1",
+            namespace="test-namespace",
+            plural="dynamographdeployments",
+            name="k8s-dynamo-job",
+            body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid="uid-1")),
+        )
+        assert not k8s_system._genai_perf_completed
+
+    def test_delete_errors(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
+        dgd_api.delete_namespaced_custom_object.side_effect = client.ApiException(status=404)
+        k8s_system.delete_tracked_dgd(tracked_job)
+
+        dgd_api.delete_namespaced_custom_object.side_effect = client.ApiException(status=409)
+        with pytest.raises(client.ApiException):
+            k8s_system.delete_tracked_dgd(tracked_job)
+
+    @pytest.mark.parametrize("uid", ["uid-1", None], ids=["tracked", "by-name"])
+    def test_pod_lookup(self, k8s_system: KubernetesSystem, k8s_dynamo_job: KubernetesJob, uid: str | None) -> None:
+        k8s_dynamo_job.uid = uid
+        frontend = client.V1Pod(
+            metadata=client.V1ObjectMeta(name="pod", labels={"nvidia.com/dynamo-component-type": "frontend"})
+        )
+        core_v1 = Mock()
+        core_v1.list_namespaced_pod.return_value.items = [frontend]
+        k8s_system._core_v1 = core_v1
+        selector = "nvidia.com/dynamo-graph-deployment-name=k8s-dynamo-job"
+
+        assert k8s_system._get_dynamo_pod_by_role("frontend", k8s_dynamo_job) == "pod"
+        with patch("subprocess.run", return_value=Mock(stdout=self.PODS_READY)) as mock_run:
+            assert k8s_system.are_vllm_pods_ready(k8s_dynamo_job) is (uid is not None)
+
+        core_v1.list_namespaced_pod.assert_called_once_with(
+            namespace="test-namespace", **({"label_selector": selector} if uid else {})
+        )
+        assert mock_run.call_args.args[0] == [
+            *["kubectl", "get", "pods", "-n", "test-namespace"],
+            *(["-l", selector] if uid else []),
+        ]
+
+    @pytest.mark.parametrize(
+        "conditions, metadata, running, benchmarked",
+        [
+            (READY, {}, False, True),
+            ([], {}, True, False),
+            ([{"type": "Failed", "status": "True"}], {}, False, False),
+            (READY, {"uid": "uid-2"}, False, False),
+            (READY, {"deletionTimestamp": "2026-01-01T00:00:00Z"}, False, False),
+        ],
+        ids=["ready", "not-ready", "failed", "replaced", "being-deleted"],
+    )
+    def test_benchmark_runs_only_on_own_ready_graph(
+        self,
+        k8s_system: KubernetesSystem,
+        dgd_api: Mock,
+        tracked_job: KubernetesJob,
+        conditions: list[dict],
+        metadata: dict[str, str],
+        running: bool,
+        benchmarked: bool,
+    ) -> None:
+        core_v1 = Mock()
+        core_v1.list_namespaced_pod.return_value.items = []
+        k8s_system._core_v1 = core_v1
+        dgd_api.get_namespaced_custom_object.return_value = self.graph(conditions, **metadata)
+
+        with (
+            patch("subprocess.run", return_value=Mock(stdout=self.PODS_READY)),
+            patch.object(k8s_system, "_run_genai_perf") as run_benchmark,
+        ):
+            assert k8s_system.is_job_running(tracked_job) is running
+
+        assert run_benchmark.called is benchmarked
+
+    def test_deleted_graph_is_not_running(
+        self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob
+    ) -> None:
+        dgd_api.get_namespaced_custom_object.side_effect = client.ApiException(status=404)
+        assert k8s_system.is_job_completed(tracked_job)
