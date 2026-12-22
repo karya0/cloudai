@@ -17,7 +17,7 @@
 import logging
 from typing import cast
 
-from cloudai.core import BaseJob, BaseRunner, TestRun
+from cloudai.core import BaseJob, BaseRunner, JobSubmissionError, TestRun
 
 from .kubernetes_job import KubernetesJob
 from .kubernetes_system import KubernetesSystem
@@ -51,7 +51,13 @@ class KubernetesRunner(BaseRunner):
         logging.info(f"Running test: {tr.name}")
         tr.output_path = self.get_job_output_path(tr)
         job_name = tr.name.replace(".", "-").lower()
-        job_spec = self.get_json_gen_strategy(self.system, tr).gen_json()
+        try:
+            job_spec = self.get_json_gen_strategy(self.system, tr).gen_json()
+        except Exception as e:
+            if self.mode != "run" or tr.step > 0:
+                raise  # A dry run has no jobs to cancel, and in a sweep only this trial fails.
+            logging.debug(f"Test {tr.name} is refused", exc_info=True)
+            raise JobSubmissionError(tr.name, "", "", "", f"{type(e).__name__}: {e}") from e
         job_kind = job_spec.get("kind", "").lower()
         logging.debug(f"Generated JSON string for test {tr.name}: {job_spec}")
 
