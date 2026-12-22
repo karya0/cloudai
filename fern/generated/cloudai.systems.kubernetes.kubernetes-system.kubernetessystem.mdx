@@ -17,6 +17,7 @@ Represents a Kubernetes system.
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.reports" />`reports` | `dict[str, cloudai.models.report.ReportConfig] \| None` | `None` |  |
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.telemetry" />`telemetry` | `dict[str, typing.Annotated[cloudai.models.telemetry.TelemetryConfig, SerializeAsAny()]]` | Factory: `dict` | Telemetry sources to collect from, one `[telemetry.&lt;name&gt;]` table per source. |
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.kube_config_path" />`kube_config_path` | `pathlib.Path` | Required |  |
+| <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.kube_context" />`kube_context` | `str \| None` | `None` |  Constraints: `MinLen(min_length=1)`. |
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.default_namespace" />`default_namespace` | `str` | Required |  |
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.gpus_per_node" />`gpus_per_node` | `int` | `1` |  |
 | <Anchor id="cloudai.systems.kubernetes.kubernetes_system.KubernetesSystem.use_host_network" />`use_host_network` | `bool \| None` | `None` |  |

@@ -798,3 +798,20 @@ def test_parallel_dse_configuration(scheduler, parallelism, pin_nodes, error, ba
     base_tr.pin_nodes = pin_nodes
     message = _validate_parallel_dse_config(base_tr, slurm_system, parallelism)
     assert (message is None) if error is None else (message is not None and error in message)
+
+
+def test_verify_system_configs_dummy_kubeconfig_has_pinned_context(tmp_path: Path) -> None:
+    kube_config = tmp_path / "kubeconfig"
+    system_toml = tmp_path / "system.toml"
+    system_toml.write_text(
+        'name = "k8s"\n'
+        'scheduler = "kubernetes"\n'
+        f'install_path = "{tmp_path / "install"}"\n'
+        f'output_path = "{tmp_path / "output"}"\n'
+        f'kube_config_path = "{kube_config}"\n'
+        'kube_context = "my-context"\n'
+        'default_namespace = "default"\n'
+    )
+
+    assert verify_system_configs([system_toml]) == 0
+    assert not kube_config.exists()
