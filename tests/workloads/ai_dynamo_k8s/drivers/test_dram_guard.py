@@ -1374,7 +1374,8 @@ def test_stream_script_reassembles_the_non_streaming_body(tmp_path):
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
     try:
         data = {"host": "127.0.0.1", "port": server.server_port, "request": {"stream": True}, "request_id": "r-warm"}
         out = subprocess.run(
@@ -1387,6 +1388,8 @@ def test_stream_script_reassembles_the_non_streaming_body(tmp_path):
         ).stdout
     finally:
         server.shutdown()
+        server.server_close()
+        thread.join()
     result = json.loads(out)
     assert 0 < result["ttft_ms"] <= result["elapsed_ms"] and result["chunks"] == 3
     body = json.loads(result["body"])
