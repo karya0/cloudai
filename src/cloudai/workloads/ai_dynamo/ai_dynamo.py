@@ -408,6 +408,24 @@ class AIPerf(Workload):
             raise ValueError("AIPerf extra_args must be a string with explicit CLI syntax")
         return self
 
+    @staticmethod
+    def render_args(args: Mapping[str, Any]) -> list[str]:
+        """Render AIPerf arguments as command-line tokens."""
+        tokens: list[str] = []
+        for key, value in args.items():
+            if value is None or value is False:
+                continue
+            if isinstance(value, list | dict):
+                raise ValueError(
+                    f"AIPerf argument {key!r} must be a scalar value. "
+                    "Use a string with AIPerf CLI syntax for multi-value arguments."
+                )
+
+            tokens.append(f"--{key}")
+            if value is not True:
+                tokens.append(str(value))
+        return tokens
+
 
 class AIPerfPhase(BaseModel):
     """Named AIPerf phase that overrides the base AIPerf configuration."""
@@ -531,6 +549,21 @@ class AIDynamoCmdArgs(CmdArgs):
             phase_data["report-name"] = f"aiperf_{phase.name}_report.csv"
 
         return AIPerf.model_validate(cloudai.util.deep_merge(base_data, phase_data))
+
+    def aiperf_profile_args(self, aiperf: AIPerf, artifact_dir: str) -> dict[str, Any]:
+        """Return the AIPerf arguments for one run: CloudAI's defaults, overridden by the configured ones."""
+        args: dict[str, Any] = {
+            "model": self.dynamo.model,
+            "endpoint-type": "chat",
+            "streaming": True,
+        }
+        args.update(aiperf.args.model_dump(by_alias=True, exclude_none=True))
+        args["artifact-dir"] = artifact_dir
+
+        if "server-metrics" not in args and "no-server-metrics" not in args:
+            args["no-server-metrics"] = True
+
+        return args
 
     @field_validator("workloads", mode="before")
     @classmethod

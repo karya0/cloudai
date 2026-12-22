@@ -31,6 +31,7 @@ from cloudai.core import TestRun
 from cloudai.systems.kubernetes import kubernetes_system as kubernetes_system_module
 from cloudai.systems.kubernetes.kubernetes_job import KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import KubernetesSystem
+from cloudai.workloads.ai_dynamo import AIDynamoArgs, AIDynamoCmdArgs, AIDynamoTestDefinition, AIPerf
 
 
 @pytest.fixture
@@ -488,7 +489,7 @@ class TestTrackedDynamoGraph:
         dgd_api.delete_namespaced_custom_object.assert_not_called()
 
     def test_kill_deletes_by_uid(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
-        k8s_system._genai_perf_completed = True
+        k8s_system._benchmark_completed = True
 
         with patch("subprocess.run") as mock_run:
             k8s_system.kill(tracked_job)
@@ -502,7 +503,7 @@ class TestTrackedDynamoGraph:
             name="k8s-dynamo-job",
             body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid="uid-1")),
         )
-        assert not k8s_system._genai_perf_completed
+        assert not k8s_system._benchmark_completed
 
     def test_delete_errors(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
         dgd_api.delete_namespaced_custom_object.side_effect = client.ApiException(status=404)
@@ -561,7 +562,7 @@ class TestTrackedDynamoGraph:
 
         with (
             patch("subprocess.run", return_value=Mock(stdout=self.PODS_READY)),
-            patch.object(k8s_system, "_run_genai_perf") as run_benchmark,
+            patch.object(k8s_system, "_run_benchmarks") as run_benchmark,
         ):
             assert k8s_system.is_job_running(tracked_job) is running
 
@@ -572,3 +573,98 @@ class TestTrackedDynamoGraph:
     ) -> None:
         dgd_api.get_namespaced_custom_object.side_effect = client.ApiException(status=404)
         assert k8s_system.is_job_completed(tracked_job)
+
+
+class TestAIPerf:
+    CSV = "Metric,avg\nTime to First Token (ms),5\nRequest Count,5.00\n"
+
+    @pytest.fixture
+    def aiperf_job(self, k8s_dynamo_job: KubernetesJob) -> KubernetesJob:
+        k8s_dynamo_job.test_run.output_path.mkdir(parents=True)
+        k8s_dynamo_job.test_run.test = AIDynamoTestDefinition(
+            name="test_dynamo",
+            description="Test AI Dynamo workload",
+            test_template_name="AIDynamo",
+            cmd_args=AIDynamoCmdArgs(
+                docker_image_url="worker:1",
+                dynamo=AIDynamoArgs(model="model", port=9000),
+                aiperf=AIPerf.model_validate(
+                    {
+                        "args": {"concurrency": 2, "tokenizer": "a b"},
+                        "extra-args": "--extra-inputs '{\"min_tokens\": 10}'",
+                    }
+                ),
+                workloads="aiperf.sh",
+            ),
+        )
+        return k8s_dynamo_job
+
+    def run_benchmarks(self, system: KubernetesSystem, job: KubernetesJob, exit_code: int) -> list[list[str]]:
+        commands = []
+
+        def fake_run(cmd: list[str], **_: object) -> Mock:
+            commands.append(cmd)
+            if cmd[1] == "exec":
+                return Mock(returncode=exit_code)
+            artifacts = Path(cmd[-1])
+            artifacts.mkdir()
+            (artifacts / "profile_export_aiperf.csv").write_text(self.CSV)
+            (artifacts / "profile_export_aiperf.json").write_text('{"request_count": {"avg": 5}}')
+            return Mock(returncode=0, stderr="")
+
+        with (
+            patch.object(system, "_get_dynamo_pod_by_role", return_value="frontend"),
+            patch("subprocess.run", side_effect=fake_run),
+        ):
+            system._run_benchmarks(job)
+        return commands
+
+    def test_runs_aiperf_and_lays_out_results(self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob) -> None:
+        output_path = aiperf_job.test_run.output_path
+        test = aiperf_job.test_run.test
+        assert isinstance(test, AIDynamoTestDefinition)
+
+        commands = self.run_benchmarks(k8s_system, aiperf_job, exit_code=0)
+
+        assert commands == [
+            [
+                *["kubectl", "exec", "-n", "test-namespace", "frontend", "--", "aiperf", "profile"],
+                *["--url", "http://localhost:9000", "--model", "model", "--endpoint-type", "chat", "--streaming"],
+                *["--concurrency", "2", "--tokenizer", "a b"],
+                *["--artifact-dir", "/tmp/cloudai/aiperf", "--no-server-metrics"],
+                *["--extra-inputs", '{"min_tokens": 10}'],
+            ],
+            ["kubectl", "cp", "test-namespace/frontend:/tmp/cloudai/aiperf", str(output_path / "aiperf_artifacts")],
+        ]
+        assert (output_path / "aiperf_report.csv").read_text() == self.CSV
+        assert test.was_run_successful(aiperf_job.test_run).is_successful
+        report = test.parse_benchmark(test.cmd_args.aiperf, output_path)
+        assert report is not None and report.completed == 5
+
+    def test_failed_aiperf_fails_the_test(self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob) -> None:
+        self.run_benchmarks(k8s_system, aiperf_job, exit_code=127)
+
+        assert not (aiperf_job.test_run.output_path / "aiperf_report.csv").exists()
+        assert not aiperf_job.test_run.test.was_run_successful(aiperf_job.test_run).is_successful
+
+    @pytest.mark.parametrize(
+        "workloads, expected",
+        [
+            ("genai_perf.sh", ["_run_genai_perf"]),
+            ("aiperf.sh", ["_run_aiperf"]),
+            ("genai_perf.sh,aiperf.sh", ["_run_genai_perf", "_run_aiperf"]),
+        ],
+    )
+    def test_workloads_select_the_benchmark(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob, workloads: str, expected: list[str]
+    ) -> None:
+        aiperf_job.test_run.test.cmd_args.workloads = workloads
+        calls = []
+
+        with (
+            patch.object(k8s_system, "_run_genai_perf", side_effect=lambda _: calls.append("_run_genai_perf")),
+            patch.object(k8s_system, "_run_aiperf", side_effect=lambda _: calls.append("_run_aiperf")),
+        ):
+            k8s_system._run_benchmarks(aiperf_job)
+
+        assert calls == expected
