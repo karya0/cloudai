@@ -33,6 +33,16 @@ kubectl get namespace cloudai-experiments
 
 Use an existing namespace or create it before running an experiment.
 
+To pin CloudAI to one context of a kubeconfig with several contexts, add `kube_context`:
+
+```toml
+kube_context = "my-cluster-context"
+```
+
+CloudAI then loads that context for its Kubernetes API clients and passes `--kubeconfig` and `--context`
+to every `kubectl` call it makes, so the current context and `KUBECONFIG` do not apply.
+With `kube_context` set, `kube_config_path` must name an existing file; CloudAI does not fall back to `~/.kube/config`.
+
 <Anchor id="choose-an-experiment" />
 
 ## Choose an experiment
