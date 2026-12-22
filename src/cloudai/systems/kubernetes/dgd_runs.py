@@ -547,9 +547,9 @@ def read_index(index: Path | None = None) -> tuple[dict[str, dict[str, Any]], li
     path = index or index_path()
     records: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
-    if not path.exists():
-        return records, errors
     try:
+        if not path.exists():
+            return records, errors
         text = path.read_text()
     except OSError as exc:
         return records, [f"{path}: cannot read the run index ({type(exc).__name__}: {exc})"]

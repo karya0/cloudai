@@ -16,6 +16,7 @@
 
 import datetime
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -710,15 +711,57 @@ class TestDeadlineReap:
         result = CliRunner().invoke(main, args)
         assert result.exit_code == 2 and "must not be empty" in result.output
 
+    @staticmethod
+    def _aliases(tmp_path: Path, index: Path) -> list[Path]:
+        hard = tmp_path / "hard.log"
+        os.link(index, hard)
+        soft = tmp_path / "soft.log"
+        soft.symlink_to(index)
+        (tmp_path / "other" / "nested").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(tmp_path / "other" / "nested")
+        # FileHandler abspath()s "link/.." to tmp_path (the index dir); a symlink-following check sees other/.
+        return [index, hard, soft, tmp_path / "sub" / ".." / "index.jsonl", tmp_path / "link" / ".." / "index.jsonl"]
+
     def test_log_file_must_not_be_the_index(self, tmp_path: Path) -> None:
         index = tmp_path / "index.jsonl"
         dgd_runs.save_record(record(tmp_path / "a", T0), index)
         before = index.read_text()
-        for alias in (index, tmp_path / "sub" / ".." / "index.jsonl"):
+        for alias in self._aliases(tmp_path, index):
             args = ["reap-dgds", "--index", str(index), "--log-file", str(alias)]
             result = CliRunner().invoke(main, args)
-            assert result.exit_code == 2 and "must not be the --index" in result.output
+            assert result.exit_code == 2 and "must not be the --index" in result.output, alias
         assert index.read_text() == before
+
+    def test_top_level_log_file_must_not_be_the_index(self, tmp_path: Path) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        before = index.read_text()
+        for alias in self._aliases(tmp_path, index):
+            result = CliRunner().invoke(main, ["--log-file", str(alias), "reap-dgds", "--index", str(index)])
+            assert result.exit_code == 2 and "must not be the --index" in result.output, alias
+        assert index.read_text() == before
+
+    def test_top_level_log_file_must_not_be_the_default_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        before = index.read_text()
+        monkeypatch.setenv(dgd_runs.INDEX_ENV, str(index))
+        for alias in self._aliases(tmp_path, index):
+            result = CliRunner().invoke(main, ["--log-file", str(alias), "run"])
+            assert result.exit_code == 2 and "must not be the --index" in result.output, alias
+        assert index.read_text() == before
+
+    @pytest.mark.parametrize("top_level", [False, True])
+    def test_log_file_resolve_error_is_a_usage_error(self, tmp_path: Path, top_level: bool) -> None:
+        index = tmp_path / "missing-index.jsonl"
+        log = tmp_path / "missing.log"
+        args = ["reap-dgds", "--index", str(index)]
+        args = ["--log-file", str(log), *args] if top_level else [*args, "--log-file", str(log)]
+        with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2 and "cannot compare" in result.output, result.output
 
     @pytest.mark.parametrize("force", [True, False])
     def test_removal_wait_is_doubled_for_now_and_deadline(self, tmp_path: Path, force: bool) -> None:
@@ -1123,3 +1166,16 @@ def test_aiperf_wrapper_selects_profiling_report(tmp_path: Path, with_top_level:
         capture_output=True,
     )
     assert (result_dir / "benchmark_report.csv").read_text() == "profiling\n"
+
+
+def test_read_index_reports_a_permission_error_on_exists(tmp_path: Path) -> None:
+    with patch.object(Path, "exists", side_effect=PermissionError("denied")):
+        records, errors = dgd_runs.read_index(tmp_path / "index.jsonl")
+    assert records == {} and "cannot read the run index" in errors[0]
+
+
+def test_log_cleanup_hint_swallows_permission_error(tmp_path: Path) -> None:
+    job = Mock()
+    job.test_run.output_path = tmp_path
+    with patch.object(Path, "is_file", side_effect=PermissionError("denied")):
+        KubernetesSystem._log_cleanup_hint(job)  # must not raise

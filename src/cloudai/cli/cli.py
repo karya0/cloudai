@@ -18,6 +18,7 @@ import argparse
 import datetime
 import logging
 import logging.config
+import os
 import signal
 import types
 from pathlib import Path
@@ -202,6 +203,10 @@ single_sbatch_opt = click.option(
 @click.version_option(prog_name="CloudAI")
 def main(log_file, log_level):
     """CloudAI is a benchmark framework focused on grading Data Center scale AI systems."""
+    from cloudai.systems.kubernetes import dgd_runs
+
+    # The handler opens log_file with mode "w" at its first record; never let that truncate the default run index.
+    _log_file_is_index(log_file, dgd_runs.index_path(), "--log-file")
     setup_logging(log_file, log_level)
 
 
@@ -362,6 +367,19 @@ def _same_file(a: Path, b: Path) -> bool:
     return a.resolve() == b.resolve()
 
 
+def _log_file_is_index(log_file: str | Path, index: Path, what: str) -> Path:
+    """Return the log path as logging.FileHandler will open it (os.path.abspath, so ".." collapses lexically before any
+    symlink), refusing with a usage error when it is, or cannot be shown not to be, the index file."""
+    try:
+        normalized = Path(os.path.abspath(log_file))
+        aliased = _same_file(normalized, index)
+    except (OSError, RuntimeError) as exc:
+        raise click.UsageError(f"cannot compare {what} {log_file} with the index {index}: {exc}") from exc
+    if aliased:
+        raise click.UsageError(f"{what} must not be the --index file")
+    return normalized
+
+
 def _check_reap_args(
     mark_done: str | None,
     uid: str | None,
@@ -371,8 +389,10 @@ def _check_reap_args(
     namespace: str | None,
     reap_log_file: Path | None,
     index: Path | None = None,
-) -> None:
-    """Usage errors for reap-dgds, before anything is reaped: empty values, bad combinations, unwritable log file."""
+) -> Path | None:
+    """Usage errors for reap-dgds, before anything is reaped: empty values, bad combinations, unwritable log file.
+
+    Returns the normalized --log-file path (the one value checked, probed and then opened), or None."""
     for flag, value in (
         ("--mark-done", mark_done),
         ("--uid", uid),
@@ -389,16 +409,17 @@ def _check_reap_args(
         raise click.UsageError("--not-before, --now, --kube-context and --namespace need --uid")
     if not_before is not None and reap_now:
         raise click.UsageError("--now and --not-before are exclusive")
-    if reap_log_file is not None:
-        from cloudai.systems.kubernetes import dgd_runs
+    if reap_log_file is None:
+        return None
+    from cloudai.systems.kubernetes import dgd_runs
 
-        if _same_file(reap_log_file, index or dgd_runs.index_path()):
-            raise click.UsageError("--log-file must not be the --index file")
-        try:
-            reap_log_file.parent.mkdir(parents=True, exist_ok=True)
-            reap_log_file.open("a").close()
-        except OSError as exc:
-            raise click.UsageError(f"--log-file {reap_log_file} is not writable: {exc}") from exc
+    reap_log_file = _log_file_is_index(reap_log_file, index or dgd_runs.index_path(), "--log-file")
+    try:
+        reap_log_file.parent.mkdir(parents=True, exist_ok=True)
+        reap_log_file.open("a").close()
+    except OSError as exc:
+        raise click.UsageError(f"--log-file {reap_log_file} is not writable: {exc}") from exc
+    return reap_log_file
 
 
 @main.command()
@@ -452,12 +473,12 @@ def reap_dgds(
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
     from cloudai.systems.kubernetes import dgd_runs
 
-    _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index)
+    reap_log_file = _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index)
     if reap_log_file is None:
         # The top-level handler stays active and opens its file with mode "w", which would truncate the index.
         root_log_file = click.get_current_context().find_root().params.get("log_file")
-        if root_log_file and _same_file(Path(root_log_file), index or dgd_runs.index_path()):
-            raise click.UsageError("the top-level --log-file must not be the --index file")
+        if root_log_file:
+            _log_file_is_index(root_log_file, index or dgd_runs.index_path(), "the top-level --log-file")
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done is not None:
