@@ -32,10 +32,26 @@ from cloudai.util.lazy_imports import lazy
 from .kubernetes_job import KubernetesJob
 
 
+def api_clients(
+    kube_config_path: Path, kube_context: str | None
+) -> tuple[k8s.client.CoreV1Api, k8s.client.BatchV1Api, k8s.client.CustomObjectsApi]:
+    """Return Kubernetes API clients pinned to one kubeconfig file and, when given, one context."""
+    configuration = lazy.k8s.client.Configuration()
+    if kube_context:
+        lazy.k8s.config.load_kube_config(
+            config_file=str(kube_config_path), context=kube_context, client_configuration=configuration
+        )
+    else:
+        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
+    api = lazy.k8s.client.ApiClient(configuration)
+    return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
+
+
 class KubernetesSystem(System):
     """Represents a Kubernetes system."""
 
     kube_config_path: Path
+    kube_context: str | None = None
     default_namespace: str
     scheduler: str = "kubernetes"
     monitor_interval: float = 1.0
@@ -45,6 +61,7 @@ class KubernetesSystem(System):
     _batch_v1: Optional[k8s.client.BatchV1Api] = None
     _custom_objects_api: Optional[k8s.client.CustomObjectsApi] = None
     _genai_perf_completed: bool = False
+    _kube_config_file: Optional[Path] = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state for pickling, excluding non-picklable Kubernetes client objects."""
@@ -69,7 +86,7 @@ class KubernetesSystem(System):
     def model_post_init(self, _context: Any = None) -> None:
         """Initialize the KubernetesSystem instance."""
         kube_config_path = self.kube_config_path
-        if not kube_config_path.is_file():
+        if not self.kube_context and not kube_config_path.is_file():
             home_directory = Path.home()
             kube_config_path = home_directory / ".kube" / "config"
         else:
@@ -85,11 +102,8 @@ class KubernetesSystem(System):
 
         # Instantiate Kubernetes APIs
         logging.debug(f"Loading kube config from: {kube_config_path}")
-        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path))
-
-        self._core_v1 = lazy.k8s.client.CoreV1Api()
-        self._batch_v1 = lazy.k8s.client.BatchV1Api()
-        self._custom_objects_api = lazy.k8s.client.CustomObjectsApi()
+        self._kube_config_file = kube_config_path
+        self._core_v1, self._batch_v1, self._custom_objects_api = api_clients(kube_config_path, self.kube_context)
 
         logging.debug(f"{self.__class__.__name__} initialized")
 
@@ -133,9 +147,18 @@ class KubernetesSystem(System):
         """
         pass
 
+    def kubectl_cmd(self, *args: str) -> list[str]:
+        """Return a kubectl command line; with kube_context set it pins --kubeconfig and --context."""
+        cmd = ["kubectl"]
+        if self.kube_context:
+            if self._kube_config_file is not None:
+                cmd.extend(["--kubeconfig", str(self._kube_config_file)])
+            cmd.extend(["--context", self.kube_context])
+        return [*cmd, *args]
+
     def get_network_attachment_definitions(self) -> list[str]:
         """Return all NetworkAttachmentDefinitions in the cluster as 'namespace/name' strings."""
-        cmd = ["kubectl", "get", "network-attachment-definitions", "--all-namespaces", "-o", "json"]
+        cmd = self.kubectl_cmd("get", "network-attachment-definitions", "--all-namespaces", "-o", "json")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -273,7 +296,7 @@ class KubernetesSystem(System):
                 raise
 
     def are_vllm_pods_ready(self, job: KubernetesJob) -> bool:
-        cmd = ["kubectl", "get", "pods", "-n", self.default_namespace]
+        cmd = self.kubectl_cmd("get", "pods", "-n", self.default_namespace)
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -346,16 +369,15 @@ class KubernetesSystem(System):
         pod_wrapper_path = "/tmp/genai_perf.sh"
 
         logging.debug(f"Copying wrapper script {wrapper_script_path} to pod {frontend_pod}")
-        cp_wrapper_cmd = [
-            "kubectl",
+        cp_wrapper_cmd = self.kubectl_cmd(
             "cp",
             str(wrapper_script_path),
             f"{self.default_namespace}/{frontend_pod}:{pod_wrapper_path}",
-        ]
+        )
         subprocess.run(cp_wrapper_cmd, capture_output=True, text=True, check=True)
 
         chmod_cmd = ["chmod", "+x", pod_wrapper_path]
-        kubectl_exec_cmd = ["kubectl", "exec", "-n", self.default_namespace, frontend_pod, "--", *chmod_cmd]
+        kubectl_exec_cmd = self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "--", *chmod_cmd)
         logging.debug(f"Making wrapper script executable in pod={frontend_pod}")
         try:
             result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10, check=True)
@@ -402,7 +424,7 @@ class KubernetesSystem(System):
             *genai_perf_cmd_parts,
         ]
 
-        kubectl_exec_cmd = ["kubectl", "exec", "-n", self.default_namespace, frontend_pod, "--", *wrapper_cmd]
+        kubectl_exec_cmd = self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "--", *wrapper_cmd)
         logging.debug(f"Executing genai-perf in pod={frontend_pod} cmd={kubectl_exec_cmd}")
         try:
             result = subprocess.run(kubectl_exec_cmd, capture_output=True, text=True, timeout=60 * 10)
@@ -422,12 +444,11 @@ class KubernetesSystem(System):
 
         tdef = cast(AIDynamoTestDefinition, job.test_run.test)
         assert isinstance(tdef, AIDynamoTestDefinition)
-        cmd = [
-            "kubectl",
+        cmd = self.kubectl_cmd(
             "cp",
             f"{self.default_namespace}/{frontend_pod}:{genai_perf_results_path}",
             str(job.test_run.output_path),
-        ]
+        )
         logging.debug(f"Copying results with command: {' '.join(cmd)}")
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
@@ -559,7 +580,7 @@ class KubernetesSystem(System):
 
     def _delete_dynamo_graph_deployment(self, job_name: str) -> None:
         logging.debug(f"Deleting DynamoGraphDeployment '{job_name}'")
-        cmd = ["kubectl", "delete", "dgd", job_name, "-n", self.default_namespace]
+        cmd = self.kubectl_cmd("delete", "dgd", job_name, "-n", self.default_namespace)
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")

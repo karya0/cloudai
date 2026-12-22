@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import ClassVar, Dict, List
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+import yaml
 from kubernetes import client
 
 from cloudai.core import TestRun
@@ -260,3 +262,79 @@ class TestResolveCniNetworks:
             pytest.raises(RuntimeError, match="NetworkAttachmentDefinitions"),
         ):
             k8s_system.resolve_cni_networks()
+
+
+class TestKubeContext:
+    @pytest.fixture
+    def kube_config(self, tmp_path: Path) -> Path:
+        path = tmp_path / "kubeconfig"
+        config = {
+            "apiVersion": "v1",
+            "kind": "Config",
+            "current-context": "ctx-a",
+            "clusters": [
+                {"name": "cluster-a", "cluster": {"server": "https://a.example:6443"}},
+                {"name": "cluster-b", "cluster": {"server": "https://b.example:6443"}},
+            ],
+            "contexts": [
+                {"name": "ctx-a", "context": {"cluster": "cluster-a", "user": "test-user"}},
+                {"name": "ctx-b", "context": {"cluster": "cluster-b", "user": "test-user"}},
+            ],
+            "users": [{"name": "test-user", "user": {"token": "test-token"}}],
+        }
+        path.write_text(yaml.dump(config))
+        return path
+
+    @staticmethod
+    def make_system(tmp_path: Path, kube_config: Path, kube_context: str | None) -> KubernetesSystem:
+        return KubernetesSystem(
+            name="test_kubernetes_system",
+            install_path=tmp_path / "install",
+            output_path=tmp_path / "output",
+            default_namespace="test-namespace",
+            kube_config_path=kube_config,
+            kube_context=kube_context,
+        )
+
+    @pytest.mark.parametrize(
+        "kube_context, host", [(None, "https://a.example:6443"), ("ctx-b", "https://b.example:6443")]
+    )
+    def test_api_clients_use_context(
+        self, tmp_path: Path, kube_config: Path, kube_context: str | None, host: str
+    ) -> None:
+        system = self.make_system(tmp_path, kube_config, kube_context)
+
+        for api in (system.core_v1, system.batch_v1, system.custom_objects_api):
+            assert api.api_client.configuration.host == host
+        assert copy.deepcopy(system).core_v1.api_client.configuration.host == host
+
+    def test_kubectl_cmd(self, tmp_path: Path, kube_config: Path) -> None:
+        assert self.make_system(tmp_path, kube_config, None).kubectl_cmd("get", "pods") == ["kubectl", "get", "pods"]
+        assert self.make_system(tmp_path, kube_config, "ctx-b").kubectl_cmd("get", "pods") == [
+            "kubectl",
+            "--kubeconfig",
+            str(kube_config.resolve()),
+            "--context",
+            "ctx-b",
+            "get",
+            "pods",
+        ]
+
+    def test_kubectl_calls_are_pinned(self, tmp_path: Path, kube_config: Path) -> None:
+        system = self.make_system(tmp_path, kube_config, "ctx-b")
+
+        with patch("subprocess.run", return_value=Mock(returncode=0)) as mock_run:
+            system._delete_dynamo_graph_deployment("test-dgd")
+
+        assert mock_run.call_args.args[0] == system.kubectl_cmd("delete", "dgd", "test-dgd", "-n", "test-namespace")
+
+    def test_pinned_context_does_not_fall_back_to_default_kubeconfig(self, tmp_path: Path, kube_config: Path) -> None:
+        home = tmp_path / "home"
+        (home / ".kube").mkdir(parents=True)
+        (home / ".kube" / "config").write_text(kube_config.read_text())
+        missing = tmp_path / "missing-kubeconfig"
+
+        with patch("pathlib.Path.home", return_value=home):
+            assert self.make_system(tmp_path, missing, None).core_v1.api_client.configuration.host
+            with pytest.raises(FileNotFoundError, match="missing-kubeconfig"):
+                self.make_system(tmp_path, missing, "ctx-b")
