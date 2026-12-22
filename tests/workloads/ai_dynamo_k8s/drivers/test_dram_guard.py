@@ -848,6 +848,46 @@ def test_tier_delta_pairs_by_full_label_set(tmp_path, before, after, delta):
     assert got == delta
 
 
+def _kvcr_bytes(labels, value):
+    return f"vllm:kv_offload_tiering_read_bytes_total{{{labels}}} {value}\n"
+
+
+def _kvcr_hits(labels, value):
+    return f"vllm:kv_offload_tiering_chunk_hits_total{{{labels}}} {value}\n"
+
+
+def test_reordered_labels_on_unchanged_kvcr_counters_are_not_new_hits(monkeypatch, tmp_path):
+    w = f"{_R35_WORKER:x}"
+    ordered = f'engine="0",tier="1:kvcr",worker_id="{w}"'
+    reordered = f'worker_id="{w}",tier="1:kvcr",engine="0"'
+    # The same counters (4 hits, 29360128 bytes) before and after, only the label order differs: zero real hits.
+    edits = {
+        "warm-before.prom": lambda t: t + _kvcr_hits(ordered, "4.0") + _kvcr_bytes(ordered, "2.9360128e+07"),
+        "warm-after.prom": lambda t: t.replace(ordered, reordered),
+    }
+    _, claims = _replay(monkeypatch, tmp_path, edits)
+
+    assert claims["consumer reused"]["status"] == "MISSING"
+    assert "KVCR tier did not serve" in claims["consumer reused"]["detail"]
+
+
+def test_reordered_label_duplicate_is_rejected(tmp_path):
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text(
+        _kvcr_hits('engine="0",tier="0:primary"', "1.0") + _kvcr_hits('tier="0:primary",engine="0"', "1.0")
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+
+
+@pytest.mark.parametrize(("before", "after"), [("-4.0", "0.0"), ("0.5", "4.5"), ("4.0", "3.0")])
+def test_tier_delta_rejects_invalid_counters(tmp_path, before, after):
+    (tmp_path / "warm-before.prom").write_text(_kvcr_hits('tier="0:primary"', before))
+    (tmp_path / "warm-after.prom").write_text(_kvcr_hits('tier="0:primary"', after))
+    with pytest.raises(ValueError, match=r"invalid|fell"):
+        dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+
+
 def test_tier_delta_rejects_duplicate_full_label_series(tmp_path):
     (tmp_path / "warm-before.prom").write_text("")
     (tmp_path / "warm-after.prom").write_text(_primary(0, "1.0") + _primary(0, "2.0"))

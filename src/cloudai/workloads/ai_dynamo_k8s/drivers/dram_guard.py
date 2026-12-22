@@ -1129,6 +1129,11 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
     }
 
 
+def _canon(labels: str) -> str:
+    """Return a label set in canonical form (pairs sorted), so a reordered label set is the same series."""
+    return "{" + ",".join(f'{k}="{v}"' for k, v in sorted(re.findall(r'(\w+)="([^"]*)"', labels))) + "}"
+
+
 def _counter(ctx: DriverContext, artifact: str, name: str, **match: str) -> tuple[str, int]:
     """Return the one vllm:{name} series whose labels include every label in match, and its integer value."""
     text = (ctx.output_dir / artifact).read_text()
@@ -1140,7 +1145,7 @@ def _counter(ctx: DriverContext, artifact: str, name: str, **match: str) -> tupl
     _require(len(rows) == 1, f"expected one {name} {match} series in {artifact}, found {len(rows)}")
     value = float(rows[0][1])
     _require(value >= 0 and value.is_integer(), f"invalid {name} counter in {artifact}")
-    return rows[0][0], int(value)
+    return _canon(rows[0][0]), int(value)
 
 
 def _delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
@@ -1175,6 +1180,7 @@ def _kvcr_counts(ctx: DriverContext, stage: str, scope: str) -> tuple[dict[str, 
     for edge in ("before", "after"):
         series: dict[str, float] = {}
         for labels, value in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()):
+            labels = _canon(labels)
             _require(labels not in series, f"duplicate {scope} series {labels} in {stage}-{edge}.prom")
             series[labels] = float(value)
         scrapes.append(series)
@@ -1234,7 +1240,7 @@ def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
     for edge in ("before", "after"):
         text = (ctx.output_dir / f"{stage}-{edge}.prom").read_text()
         found = [
-            (labels, float(value))
+            (_canon(labels), float(value))
             for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
             if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
         ]
@@ -1242,12 +1248,12 @@ def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
         _require(len(rows) == len(found), f"duplicate {name} {match} series in {stage}-{edge}.prom")
         scrapes.append(rows)
     before, after = scrapes
-    deltas = [value - before.get(labels, 0.0) for labels, value in after.items()]
     _require(
-        all(d >= 0 and d.is_integer() and value >= 0 for d, value in zip(deltas, after.values(), strict=True)),
+        all(v >= 0 and v.is_integer() for rows in scrapes for v in rows.values()),
         f"invalid {name} {match} counters in {stage}",
     )
-    return int(sum(deltas))
+    _require(all(v >= before.get(k, 0.0) for k, v in after.items()), f"{name} {match} fell during the {stage} probe")
+    return int(sum(v - before.get(k, 0.0) for k, v in after.items()))
 
 
 _FINISH_REASONS = ("stop", "length", "abort", "error", "repetition")
