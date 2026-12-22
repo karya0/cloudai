@@ -27,10 +27,17 @@ import yaml
 from kubernetes import client
 from pydantic import ValidationError
 
-from cloudai.core import TestRun
+from cloudai.core import METRIC_ERROR, TestRun
 from cloudai.systems.kubernetes import kubernetes_system as kubernetes_system_module
 from cloudai.systems.kubernetes.kubernetes_job import KubernetesJob
 from cloudai.systems.kubernetes.kubernetes_system import KubernetesSystem
+from cloudai.workloads.ai_dynamo import (
+    AIDynamoArgs,
+    AIDynamoCmdArgs,
+    AIDynamoReportGenerationStrategy,
+    AIDynamoTestDefinition,
+    AIPerf,
+)
 
 
 @pytest.fixture
@@ -466,7 +473,7 @@ class TestTrackedDynamoGraph:
         dgd_api.delete_namespaced_custom_object.assert_not_called()
 
     def test_kill_deletes_by_uid(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
-        k8s_system._genai_perf_completed = True
+        k8s_system._benchmark_completed = True
 
         with patch("subprocess.run") as mock_run:
             k8s_system.kill(tracked_job)
@@ -480,7 +487,7 @@ class TestTrackedDynamoGraph:
             name="k8s-dynamo-job",
             body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid="uid-1")),
         )
-        assert not k8s_system._genai_perf_completed
+        assert not k8s_system._benchmark_completed
 
     def test_delete_errors(self, k8s_system: KubernetesSystem, dgd_api: Mock, tracked_job: KubernetesJob) -> None:
         dgd_api.delete_namespaced_custom_object.side_effect = client.ApiException(status=404)
@@ -516,7 +523,7 @@ class TestTrackedDynamoGraph:
 
         with (
             patch("subprocess.run", return_value=Mock(stdout="NAME READY STATUS\nk8s-dynamo-job-pod 1/1 Running")),
-            patch.object(k8s_system, "_run_genai_perf"),
+            patch.object(k8s_system, "_run_benchmark"),
             patch.object(k8s_system, "_get_dynamo_pod_by_role", side_effect=lambda role, _: role),
         ):
             k8s_system.is_job_running(k8s_dynamo_job)
@@ -577,7 +584,7 @@ class TestTrackedDynamoGraph:
 
         with (
             patch("subprocess.run", return_value=Mock(stdout=self.PODS_READY)),
-            patch.object(k8s_system, "_run_genai_perf") as run_benchmark,
+            patch.object(k8s_system, "_run_benchmark") as run_benchmark,
         ):
             assert k8s_system.is_job_running(tracked_job) is running
 
@@ -588,3 +595,191 @@ class TestTrackedDynamoGraph:
     ) -> None:
         dgd_api.get_namespaced_custom_object.side_effect = client.ApiException(status=404)
         assert k8s_system.is_job_completed(tracked_job)
+
+
+class TestAIPerf:
+    CSV = (
+        "Metric,avg\nTime to First Token (ms),5\nInter Token Latency (ms),5\n"
+        "Output Token Throughput (tokens/sec),5\nRequest Count,5.00\n"
+    )
+    JSON = '{"request_count": {"avg": 5}, "time_to_first_token": {"avg": 5}}'
+
+    @pytest.fixture
+    def aiperf_job(self, k8s_dynamo_job: KubernetesJob) -> KubernetesJob:
+        k8s_dynamo_job.test_run.output_path.mkdir(parents=True)
+        k8s_dynamo_job.test_run.test = AIDynamoTestDefinition(
+            name="test_dynamo",
+            description="Test AI Dynamo workload",
+            test_template_name="AIDynamo",
+            cmd_args=AIDynamoCmdArgs(
+                docker_image_url="worker:1",
+                dynamo=AIDynamoArgs(model="model", port=9000),
+                aiperf=AIPerf.model_validate(
+                    {
+                        "args": {"concurrency": 2, "tokenizer": "a b"},
+                        "extra-args": "--extra-inputs '{\"min_tokens\": 10}'",
+                    }
+                ),
+                workloads="aiperf.sh",
+            ),
+        )
+        return k8s_dynamo_job
+
+    def run_benchmark(
+        self, system: KubernetesSystem, job: KubernetesJob, exit_code: int, cp_code: int = 0, report: bool = True
+    ) -> list[list[str]]:
+        commands = []
+
+        def fake_run(cmd: list[str], **_: object) -> Mock:
+            commands.append(cmd)
+            if cmd[1] == "exec":
+                return Mock(returncode=exit_code)
+            artifacts = Path(cmd[-1])
+            artifacts.mkdir()
+            if report:
+                (artifacts / "profile_export_aiperf.csv").write_text(self.CSV)
+            (artifacts / "profile_export_aiperf.json").write_text(self.JSON)
+            return Mock(returncode=cp_code, stderr="")
+
+        with (
+            patch.object(system, "_get_dynamo_pod_by_role", return_value="frontend"),
+            patch("subprocess.run", side_effect=fake_run),
+        ):
+            system._run_benchmark(job)
+        return commands
+
+    def test_runs_aiperf_and_lays_out_results(self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob) -> None:
+        output_path = aiperf_job.test_run.output_path
+        test = aiperf_job.test_run.test
+        assert isinstance(test, AIDynamoTestDefinition)
+
+        commands = self.run_benchmark(k8s_system, aiperf_job, exit_code=0)
+
+        assert commands == [
+            [
+                *["kubectl", "exec", "-n", "test-namespace", "frontend", "--", "aiperf", "profile"],
+                *["--url", "http://localhost:9000", "--model", "model", "--endpoint-type", "chat", "--streaming"],
+                *["--concurrency", "2", "--tokenizer", "a b"],
+                *["--artifact-dir", "/tmp/cloudai/aiperf", "--no-server-metrics"],
+                *["--extra-inputs", '{"min_tokens": 10}'],
+            ],
+            ["kubectl", "cp", "test-namespace/frontend:/tmp/cloudai/aiperf", str(output_path / "aiperf_artifacts")],
+        ]
+        assert (output_path / "aiperf_report.csv").read_text() == self.CSV
+        assert test.was_run_successful(aiperf_job.test_run).is_successful
+        report = test.parse_benchmark(test.cmd_args.aiperf, output_path)
+        assert report is not None and report.completed == 5
+
+    @pytest.mark.parametrize(
+        "exit_code, cp_code, report", [(127, 0, True), (0, 1, True), (0, 0, False)], ids=["aiperf", "copy", "no-report"]
+    )
+    def test_failed_aiperf_fails_the_test(
+        self,
+        k8s_system: KubernetesSystem,
+        aiperf_job: KubernetesJob,
+        exit_code: int,
+        cp_code: int,
+        report: bool,
+    ) -> None:
+        test = aiperf_job.test_run.test
+        assert isinstance(test, AIDynamoTestDefinition)
+        output_path = aiperf_job.test_run.output_path
+        failed_path = output_path / "aiperf_artifacts-failed"
+
+        self.run_benchmark(k8s_system, aiperf_job, exit_code, cp_code, report)
+
+        assert not (output_path / "aiperf_artifacts").exists()
+        assert (failed_path / "profile_export_aiperf.json").read_text() == self.JSON
+        assert (failed_path / "profile_export_aiperf.csv").exists() is report
+        assert not (output_path / "aiperf_report.csv").exists()
+        assert not (output_path / test.success_marker).exists()
+        result = test.was_run_successful(aiperf_job.test_run)
+        assert not result.is_successful
+        assert f"aiperf failed: exit code {exit_code}, see {output_path / 'aiperf.log'}" in result.error_message
+        assert f"copying its results: exit code {cp_code}" in result.error_message
+
+    @pytest.mark.parametrize("failure", ["aiperf", "shutil.copy", "pathlib.Path.touch"])
+    def test_reports_ignore_a_failed_aiperf_run(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob, failure: str
+    ) -> None:
+        tr = aiperf_job.test_run
+        test = tr.test
+        assert isinstance(test, AIDynamoTestDefinition)
+
+        if failure == "aiperf":
+            self.run_benchmark(k8s_system, aiperf_job, exit_code=127)
+        else:
+            with patch(failure, side_effect=OSError("disk full")):
+                self.run_benchmark(k8s_system, aiperf_job, exit_code=0)
+
+        assert test.parse_benchmark(test.cmd_args.aiperf, tr.output_path) is None
+        assert test.inference_reports(k8s_system, tr) == []  # What the Pareto report reads.
+        assert test.metric_observations(k8s_system, tr) == []
+        strategy = AIDynamoReportGenerationStrategy(k8s_system, tr)
+        assert strategy.parse_results() is None  # What the comparison report reads.
+        assert strategy.get_metric("Time to First Token (ms)") is METRIC_ERROR
+        assert (tr.output_path / "aiperf_artifacts-failed/profile_export_aiperf.json").read_text() == self.JSON
+
+    @pytest.mark.parametrize(
+        "error", [ValueError("embedded null byte"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")]
+    )
+    def test_value_error_is_a_failed_benchmark(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob, error: ValueError
+    ) -> None:
+        with (
+            patch.object(k8s_system, "_get_dynamo_pod_by_role", return_value="frontend"),
+            patch("subprocess.run", side_effect=error),
+        ):
+            k8s_system._run_benchmark(aiperf_job)
+
+        result = aiperf_job.test_run.test.was_run_successful(aiperf_job.test_run)
+        assert not result.is_successful
+        assert f"aiperf failed: {error}" in result.error_message
+
+    def test_second_failure_replaces_the_failed_artifacts(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob
+    ) -> None:
+        self.run_benchmark(k8s_system, aiperf_job, exit_code=127)
+        self.run_benchmark(k8s_system, aiperf_job, exit_code=0, report=False)
+
+        failed_path = aiperf_job.test_run.output_path / "aiperf_artifacts-failed"
+        assert [path.name for path in failed_path.iterdir()] == ["profile_export_aiperf.json"]
+
+    @pytest.mark.parametrize(
+        "report, artifacts",
+        [("aiperf_report.csv", "aiperf_artifacts"), ("aiperf_artifacts", "aiperf_artifacts"), ("a", "a-failed")],
+        ids=["default", "same-name", "nested-names"],
+    )
+    def test_output_error_replaces_the_failed_artifacts(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob, report: str, artifacts: str
+    ) -> None:
+        test, output_path = aiperf_job.test_run.test, aiperf_job.test_run.output_path
+        assert isinstance(test, AIDynamoTestDefinition)
+        test.cmd_args.aiperf.report_name, test.cmd_args.aiperf.artifact_dir_name = report, artifacts
+        failed_path = output_path / f"{artifacts}-failed"
+        failed_path.mkdir()
+        (failed_path / "earlier-run").write_text("")
+
+        with patch("pathlib.Path.touch", side_effect=OSError("disk full")):
+            self.run_benchmark(k8s_system, aiperf_job, exit_code=0)
+
+        assert test.parse_benchmark(test.cmd_args.aiperf, output_path) is None
+        assert (failed_path / "profile_export_aiperf.json").read_text() == self.JSON
+        assert not (failed_path / "earlier-run").exists()
+
+    @pytest.mark.parametrize(
+        "workloads, expected", [("genai_perf.sh", ["_run_genai_perf"]), ("aiperf.sh", ["_run_aiperf"])]
+    )
+    def test_workloads_select_the_benchmark(
+        self, k8s_system: KubernetesSystem, aiperf_job: KubernetesJob, workloads: str, expected: list[str]
+    ) -> None:
+        aiperf_job.test_run.test.cmd_args.workloads = workloads
+        calls = []
+
+        with (
+            patch.object(k8s_system, "_run_genai_perf", side_effect=lambda _: calls.append("_run_genai_perf")),
+            patch.object(k8s_system, "_run_aiperf", side_effect=lambda _: calls.append("_run_aiperf")),
+        ):
+            k8s_system._run_benchmark(aiperf_job)
+
+        assert calls == expected
