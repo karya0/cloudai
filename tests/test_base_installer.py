@@ -310,3 +310,15 @@ def test_check_supported(installer: KubernetesInstaller | SlurmInstaller, monkey
 
         res = installer.mark_as_installed_one(item)
         assert res.success, f"Failed to mark as installed {item} for {installer.__class__.__name__=} {res.message=}"
+
+
+def test_kubernetes_prerequisites_skip_default_config_when_pinned(k8s_system: KubernetesSystem, tmp_path: Path) -> None:
+    pinned = KubernetesSystem(
+        **{**k8s_system.model_dump(), "kube_context": "test-context"},
+    )
+
+    with patch("kubernetes.config.load_kube_config", side_effect=RuntimeError("no default")) as load:
+        assert not KubernetesInstaller(k8s_system)._check_prerequisites().success
+        assert KubernetesInstaller(pinned)._check_prerequisites().success
+
+    assert load.call_count == 1
