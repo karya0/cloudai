@@ -203,10 +203,10 @@ single_sbatch_opt = click.option(
 @click.version_option(prog_name="CloudAI")
 def main(log_file, log_level):
     """CloudAI is a benchmark framework focused on grading Data Center scale AI systems."""
-    from cloudai.systems.kubernetes import dgd_runs
-
     # The handler opens log_file with mode "w" at its first record; never let that truncate the default run index.
-    _log_file_is_index(log_file, dgd_runs.index_path(), "--log-file")
+    # reap-dgds reconfigures logging before any record (the handler is delayed) and guards the file itself.
+    if click.get_current_context().invoked_subcommand != "reap-dgds":
+        _log_file_is_index(log_file, None, "--log-file")
     setup_logging(log_file, log_level)
 
 
@@ -367,10 +367,13 @@ def _same_file(a: Path, b: Path) -> bool:
     return a.resolve() == b.resolve()
 
 
-def _log_file_is_index(log_file: str | Path, index: Path, what: str) -> Path:
+def _log_file_is_index(log_file: str | Path, index: Path | None, what: str) -> Path:
     """Return the log path as logging.FileHandler will open it (os.path.abspath, so ".." collapses lexically before any
     symlink), refusing with a usage error when it is, or cannot be shown not to be, the index file."""
+    from cloudai.systems.kubernetes import dgd_runs
+
     try:
+        index = index or dgd_runs.index_path()
         normalized = Path(os.path.abspath(log_file))
         aliased = _same_file(normalized, index)
     except (OSError, RuntimeError) as exc:
@@ -411,9 +414,7 @@ def _check_reap_args(
         raise click.UsageError("--now and --not-before are exclusive")
     if reap_log_file is None:
         return None
-    from cloudai.systems.kubernetes import dgd_runs
-
-    reap_log_file = _log_file_is_index(reap_log_file, index or dgd_runs.index_path(), "--log-file")
+    reap_log_file = _log_file_is_index(reap_log_file, index, "--log-file")
     try:
         reap_log_file.parent.mkdir(parents=True, exist_ok=True)
         reap_log_file.open("a").close()
@@ -478,7 +479,7 @@ def reap_dgds(
         # The top-level handler stays active and opens its file with mode "w", which would truncate the index.
         root_log_file = click.get_current_context().find_root().params.get("log_file")
         if root_log_file:
-            _log_file_is_index(root_log_file, index or dgd_runs.index_path(), "the top-level --log-file")
+            _log_file_is_index(root_log_file, index, "the top-level --log-file")
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done is not None:

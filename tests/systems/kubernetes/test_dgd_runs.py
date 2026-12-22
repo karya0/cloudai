@@ -753,6 +753,27 @@ class TestDeadlineReap:
             assert result.exit_code == 2 and "must not be the --index" in result.output, alias
         assert index.read_text() == before
 
+    def test_top_level_index_log_file_is_accepted_with_a_safe_reap_log_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The group handler is delayed and reap-dgds replaces it before any record, so the index is never opened "w".
+        index = tmp_path / "index.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), index)
+        before = index.read_bytes()
+        monkeypatch.setenv(dgd_runs.INDEX_ENV, str(index))
+        safe = tmp_path / "safe.log"
+        result = CliRunner().invoke(main, ["--log-file", str(index), "reap-dgds", "--log-file", str(safe)])
+        assert result.exit_code == 0, result.output
+        assert index.read_bytes() == before
+        bad = CliRunner().invoke(main, ["--log-file", str(index), "reap-dgds"])
+        assert bad.exit_code == 2 and "must not be the --index" in bad.output
+        assert index.read_bytes() == before
+
+    def test_index_path_error_is_a_usage_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(dgd_runs.INDEX_ENV, "~nosuchuser-xyz/index.jsonl")
+        result = CliRunner().invoke(main, ["--log-file", str(tmp_path / "x.log"), "run"])
+        assert result.exit_code == 2 and "cannot compare" in result.output, result.output
+
     @pytest.mark.parametrize("top_level", [False, True])
     def test_log_file_resolve_error_is_a_usage_error(self, tmp_path: Path, top_level: bool) -> None:
         index = tmp_path / "missing-index.jsonl"
