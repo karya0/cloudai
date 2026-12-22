@@ -97,9 +97,73 @@ To change worker sizing, copy the scenario and edit each worker's `num-nodes` an
 Keep the tensor parallel size consistent with the GPUs available to that worker. Workers spanning multiple nodes
 also need Dynamo's multinode orchestration components on the cluster.
 
-The Kubernetes path uses `cmd_args.genai_perf` settings from the scenario.
 The frontend uses the Dynamo operator's defaults; `ingress-cmd` applies only on Slurm.
-Inspect `deployment.yaml`, `genai_perf.log`, and the collected GenAI-Perf artifacts in the case output directory.
+Inspect `deployment.yaml`, the benchmark log, and the collected benchmark artifacts in the case output directory.
+
+<Anchor id="kubernetes-benchmark-tool" />
+
+### Benchmark Tool on Kubernetes
+
+`cmd_args.workloads` selects the benchmark. CloudAI runs it in the default container of the frontend pod, so that
+container's image must include the tool:
+
+- `genai_perf.sh` (default) uses `cmd_args.genai_perf` and writes `genai_perf.log` and `genai_perf_report.csv`.
+- `aiperf.sh` uses `cmd_args.aiperf` and writes `aiperf.log`, `aiperf_artifacts/`, and `aiperf_report.csv`.
+
+CloudAI rejects options that it does not support on Kubernetes: `aiperf_accuracy` and, with `aiperf.sh`,
+`aiperf_phases`, `aiperf.setup-cmd`, `server-metrics = "auto"`, and an `aiperf.artifact-dir-name` that is not a plain
+directory name. It does so when it submits the test, so jobs of earlier tests keep running in the cluster. A dry run
+shows the error without starting anything.
+
+<Anchor id="deploy-a-dynamographdeployment-template" />
+
+### Deploy a DynamoGraphDeployment Template
+
+Set `cmd_args.dgd_template` to benchmark your own graph instead of the one CloudAI generates. The operator must serve
+`nvidia.com/v1beta1` `DynamoGraphDeployment` resources. The supplied example deploys a frontend and one aggregated
+vLLM worker with one GPU, and measures it with AIPerf:
+
+```bash
+uv run cloudai run --system-config kubernetes.toml \
+    --tests-dir conf/experimental/ai_dynamo/test \
+    --test-scenario conf/experimental/ai_dynamo/test_scenario/vllm_dgd_k8s.toml
+```
+
+The template is `conf/experimental/ai_dynamo/dgd/vllm_agg.yaml`. A relative `dgd_template` path is resolved from the
+directory where you run CloudAI. CloudAI sets only these fields and keeps the rest of the template:
+
+| Template field | Value |
+| --- | --- |
+| `metadata.name` | `cmd_args.dgd_name`, if set |
+| `image` of the `main` container in `worker`, `prefill`, and `decode` components | `cmd_args.docker_image_url` |
+| The argument after `--model` in the `args` of those containers | `cmd_args.dynamo.model` |
+
+Set everything else in the template, including the frontend image, replicas, and GPU resources. The
+`prefill_worker` and `decode_worker` settings are not used, and reports omit worker roles and GPU counts.
+`cmd_args.dynamo.port` must match the frontend's HTTP port.
+
+AIPerf loads the tokenizer in the frontend pod. The example downloads the public `Qwen/Qwen3-0.6B` tokenizer from
+Hugging Face, so the pod needs network access. Without it, mount a populated Hugging Face cache and set `HF_HOME` in
+the template. For a gated model, provide `HF_TOKEN` to the frontend and the workers from a Secret.
+
+CloudAI never replaces an existing graph: if the name is taken, the run fails and the existing graph is left alone.
+It requests deletion of the graph it created when the test completes, fails, or is interrupted. Limitations:
+
+- `iterations` above 1 and DSE are rejected.
+- Deletion is requested but not verified. Check that the graph and its pods are gone before you rely on their GPUs.
+  If the request itself keeps failing, the log gives the name and UID of the graph to delete by hand.
+- CloudAI waits until you interrupt the run if the graph never becomes Ready, or if a finished pod has the graph-name
+  label. It reads conditions, not `status.state`, so a graph marked `failed` is also waited on.
+- If the response to the create request is lost, the graph can be left running and must be deleted by hand.
+- Pods are found by the operator's graph-name label; do not recreate the graph or reuse that label during the test.
+- `--model=X` is not replaced. It is rejected if `X` differs from `cmd_args.dynamo.model`, unless the arguments also set
+  `--served-model-name` or `X` contains a `$(VAR)` reference. CloudAI does not check that those match.
+- A model set in `command`, a shell string, or another option (`--model-path`) is neither replaced nor checked.
+- `cmd_args.dynamo.model` must be a Hugging Face repository even with `--served-model-name`: CloudAI may download it.
+- The per-GPU throughput that `genai_perf.sh` reports uses the system's `gpus_per_node`, not the template's GPUs.
+- Set [`kube_context`](/guides/kubernetes); without it, `kubectl` ignores `kube_config_path` and may use another cluster.
+- A test with `dgd_template` must be the only test in its scenario.
+- AIPerf runs without a timeout.
 
 <Anchor id="run-using-slurm" />
 
@@ -571,6 +635,7 @@ Request Count,50.00
 The following backends are available via the `conf/experimental/ai_dynamo/test/` directory:
 
 - **vLLM** (`vllm.toml`) — use with `test_scenario/vllm_slurm.toml`
+- **vLLM on Kubernetes from a template** (`vllm_dgd.toml`) — use with `test_scenario/vllm_dgd_k8s.toml`
 - **vLLM multinode worker** — use `test_scenario/vllm_multinode_worker_slurm.toml`
 - **vLLM WideEP** — use `test_scenario/vllm_wideep_slurm.toml`
 - **vLLM with LMCache config propagation** — use self-contained scenario `test_scenario/vllm_lmcache.toml`
