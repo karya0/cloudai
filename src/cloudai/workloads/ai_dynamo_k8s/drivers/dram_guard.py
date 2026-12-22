@@ -31,6 +31,7 @@ import json
 import re
 import subprocess
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 from urllib.parse import urlsplit
@@ -1130,7 +1131,8 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
 
 
 _LABEL = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"\s*(?:,|$)')
-_SAMPLE = re.compile(r"^(vllm:[A-Za-z0-9_:]+)(?:\{(.*)\})?[ \t]+(\S+)(?:[ \t]+-?\d+)?[ \t]*$")
+# No timestamp: the exporter emits none, and a sample that carries one is rejected as unparseable.
+_SAMPLE = re.compile(r"^(vllm:[A-Za-z0-9_:]+)(?:\{(.*)\})? +(\S+) *$")
 _UNESCAPE = {"\\": "\\", '"': '"', "n": "\n"}
 Labels = tuple[tuple[str, str], ...]
 
@@ -1147,7 +1149,11 @@ def _parse_labels(body: str) -> Labels:
         m = _LABEL.match(body, pos)
         _require(m is not None, f"unparseable metric labels: {body!r}")
         assert m is not None
-        value = re.sub(r"\\(.)", lambda e: _UNESCAPE.get(e.group(1), "\\" + e.group(1)), m.group(2))
+        _require(
+            all(e in _UNESCAPE for e in re.findall(r"\\(.)", m.group(2))),
+            f"unknown escape in metric labels: {body!r}",
+        )
+        value = re.sub(r"\\(.)", lambda e: _UNESCAPE[e.group(1)], m.group(2))
         pairs.append((m.group(1), value))
         pos = m.end()
     names = [k for k, _ in pairs]
@@ -1162,9 +1168,14 @@ def _render(labels: Labels) -> str:
 def _scrape(ctx: DriverContext, artifact: str) -> list[tuple[str, Labels, float]]:
     """Every vllm: sample of one scrape as (name, canonical labels, value); any line that does not parse fails."""
     samples = []
-    for line in (ctx.output_dir / artifact).read_text().splitlines():
+    for line in (ctx.output_dir / artifact).read_text().split("\n"):  # never splitlines(): U+2028 etc. are not breaks
+        line = line.removesuffix("\r")
         if not line.startswith("vllm:"):
             continue
+        _require(
+            not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in line),
+            f"control character in metric line in {artifact}: {line[:120]!r}",
+        )
         m = _SAMPLE.match(line)
         _require(m is not None, f"unparseable metric line in {artifact}: {line[:120]!r}")
         assert m is not None

@@ -903,6 +903,31 @@ def test_kvcr_scope_is_matched_exactly_not_by_substring(tmp_path):
         dram_guard._remote_deliver(_replay_ctx(tmp_path), "warm", _WHO)
 
 
+@pytest.mark.parametrize(
+    ("line", "reason"),
+    [
+        (r'vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary",model="a\q"} 1.0', "unknown escape"),
+        ('vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary",model="a\u2028b"} 1.0', "control character"),
+        ('vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary"} 1.0\x0b', "control character"),
+        ('vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary"} 1.0 1700000000000', "unparseable"),
+    ],
+)
+def test_tier_delta_rejects_unknown_escape_control_character_and_timestamp(tmp_path, line, reason):
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text(line + "\n")
+
+    with pytest.raises(ValueError, match=reason):
+        dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+
+
+def test_crlf_scrape_still_parses(tmp_path):
+    (tmp_path / "warm-before.prom").write_text("")
+    (tmp_path / "warm-after.prom").write_text(_kvcr_hits('tier="0:primary"', "2.0").replace("\n", "\r\n"))
+
+    got = dram_guard._tier_delta(_replay_ctx(tmp_path), "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary")
+    assert got == 2
+
+
 def test_unparseable_vllm_line_fails(tmp_path):
     (tmp_path / "warm-before.prom").write_text("")
     (tmp_path / "warm-after.prom").write_text('vllm:kv_offload_tiering_chunk_hits_total{tier="0:primary" 1.0\n')
