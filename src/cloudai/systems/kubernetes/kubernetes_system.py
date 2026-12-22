@@ -53,6 +53,7 @@ class KubernetesSystem(System):
     _custom_objects_api: Optional[k8s.client.CustomObjectsApi] = None
     _genai_perf_completed: bool = False
     _kubectl_pin: tuple[str, ...] = ()
+    _dry_run: bool = False
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state for pickling, excluding non-picklable Kubernetes client objects."""
@@ -567,6 +568,8 @@ class KubernetesSystem(System):
         self.delete_job(k_job.name, k_job.kind)
 
     def delete_job(self, job_name: str, job_kind: str) -> None:
+        if self._dry_run:
+            return  # Nothing was created, so the name can only match somebody else's job.
         if "mpijob" in job_kind.lower():
             self._delete_mpi_job(job_name)
         elif "job" in job_kind.lower():
