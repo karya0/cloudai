@@ -22,7 +22,7 @@ import pytest
 import yaml
 from kubernetes import client
 
-from cloudai.core import TestRun, TestScenario
+from cloudai.core import JobFailureError, TestRun, TestScenario
 from cloudai.systems.kubernetes import KubernetesSystem
 from cloudai.systems.kubernetes.kubernetes_runner import KubernetesRunner
 from cloudai.workloads.ai_dynamo import AIDynamoArgs, AIDynamoCmdArgs, AIDynamoTestDefinition
@@ -210,3 +210,50 @@ def test_generated_graph_is_still_replaced_and_deleted_by_name(
     assert [c.args[0] for c in mock_run.call_args_list] == [delete, delete]
     assert dgd_api.create_namespaced_custom_object.call_args.kwargs["version"] == "v1alpha1"
     dgd_api.delete_namespaced_custom_object.assert_not_called()
+
+
+def test_malformed_aiperf_arguments_are_refused_before_create(
+    k8s_system: KubernetesSystem, dgd_api: Mock, tmp_path: Path
+) -> None:
+    runner = make_runner(k8s_system, tmp_path, workloads="aiperf.sh", aiperf={"extra_args": '--name "a b'})
+
+    with (
+        patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+        patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="frontend"),
+        patch("subprocess.run", return_value=Mock(returncode=0)),
+        pytest.raises(ValueError, match="No closing quotation"),
+    ):
+        runner.run()
+
+    dgd_api.create_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.parametrize("uses_template", [True, False], ids=["template", "generated"])
+def test_aiperf_output_error_fails_the_test_and_deletes_the_graph(
+    k8s_system: KubernetesSystem, dgd_api: Mock, tmp_path: Path, template: Path, uses_template: bool
+) -> None:
+    cmd_args: dict[str, Any] = {"dgd_template": template} if uses_template else {}
+    runner = make_runner(k8s_system, tmp_path, workloads="aiperf.sh", **cmd_args)
+    runner.test_scenario.job_status_check = True
+    k8s_system._core_v1 = Mock()
+    # aiperf.log cannot be opened, and a report and a success marker are already there.
+    output_path = tmp_path / "results/tr/0"
+    (output_path / "aiperf.log").mkdir(parents=True)
+    (output_path / "aiperf_report.csv").write_text("Metric,avg\nRequest Count,5\n")
+    (output_path / "success-marker.txt").touch()
+
+    with (
+        patch.object(KubernetesSystem, "are_vllm_pods_ready", return_value=True),
+        patch.object(KubernetesSystem, "_get_dynamo_pod_by_role", return_value="frontend"),
+        patch("subprocess.run", return_value=Mock(returncode=0)) as mock_run,
+        pytest.raises(JobFailureError, match=r"aiperf failed: .*aiperf\.log"),
+    ):
+        runner.run()
+
+    dgd_api.create_namespaced_custom_object.assert_called_once()
+    assert deleted_uids(dgd_api) == (["uid-1"] if uses_template else [])
+    # A generated graph is deleted by name: any old one before create, then its own.
+    names = [] if uses_template else ["test-namespace", "graph"]
+    assert [c.args[0] for c in mock_run.call_args_list] == [
+        ["kubectl", "delete", "dgd", name, "-n", "test-namespace"] for name in names
+    ]
