@@ -8,6 +8,8 @@ Arguments for AI Dynamo.
 | --- | --- | --- | --- |
 | <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.dynamo_version" />`dynamo_version` | `str` | `'f7e468c7e8ff0d1426db987564e60572167e8464'` | AI Dynamo Git commit, tag, or branch. |
 | <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.docker_image_url" />`docker_image_url` | `str` | Required |  |
+| <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.dgd_template" />`dgd_template` | `pathlib.Path \| None` | `None` | Kubernetes only: DynamoGraphDeployment YAML to deploy instead of the generated graph. |
+| <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.dgd_name" />`dgd_name` | `str \| None` | `None` | Name for the graph created from `dgd_template`; defaults to the name in the template. Constraints: `MaxLen(max_length=63)`, `_PydanticGeneralMetadata(pattern='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')`. |
 | <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.startup_cmd" />`startup_cmd` | `str \| None` | `None` |  |
 | <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.startup_cmd_docker_image" />`startup_cmd_docker_image` | `str \| None` | `None` |  |
 | <Anchor id="cloudai.workloads.ai_dynamo.ai_dynamo.AIDynamoCmdArgs.storage_cache_dir" />`storage_cache_dir` | `str \| list[str] \| None` | `'/tmp'` |  |

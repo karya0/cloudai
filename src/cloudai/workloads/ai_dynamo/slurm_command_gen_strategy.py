@@ -550,6 +550,9 @@ class AIDynamoSlurmCommandGenStrategy(SlurmCommandGenStrategy):
         return args
 
     def _gen_srun_command(self) -> str:
+        if self.td.cmd_args.dgd_template is not None:
+            raise ValueError("dgd_template is only supported on Kubernetes")
+
         num_nodes, node_list = self.get_cached_nodes_spec()
 
         out_dir = str(self.test_run.output_path.absolute())

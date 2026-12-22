@@ -14,12 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from typing import Any, ClassVar, cast
 from unittest.mock import patch
 
 import pytest
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from cloudai.core import TestRun
 from cloudai.systems.kubernetes import KubernetesSystem
@@ -275,3 +276,130 @@ class TestDynamoCniNetworking:
             svc = deployment["spec"]["services"][svc_name]
             assert "extraPodMetadata" not in svc
             assert svc["extraPodSpec"]["hostNetwork"] is True
+
+
+class TestDgdTemplate:
+    GRAPH: ClassVar[dict[str, Any]] = {
+        "apiVersion": "nvidia.com/v1beta1",
+        "kind": "DynamoGraphDeployment",
+        "metadata": {"name": "graph", "labels": {"team": "a"}},
+        "spec": {
+            "components": [
+                {
+                    "name": "Frontend",
+                    "type": "frontend",
+                    "podTemplate": {"spec": {"containers": [{"name": "main", "image": "frontend:1"}]}},
+                },
+                {
+                    "name": "decode",
+                    "type": "decode",
+                    "replicas": 2,
+                    "podTemplate": {
+                        "spec": {
+                            "containers": [
+                                {"name": "sidecar", "image": "sidecar:1"},
+                                {"name": "main", "image": "worker:1", "args": ["--model", "m", "--mode", "decode"]},
+                            ]
+                        }
+                    },
+                },
+            ]
+        },
+    }
+
+    @pytest.fixture
+    def template_gen(self, k8s_system: KubernetesSystem, base_tr: TestRun) -> AIDynamoKubernetesJsonGenStrategy:
+        base_tr.output_path.mkdir(parents=True)
+        base_tr.test = AIDynamoTestDefinition(
+            name="test_dynamo",
+            description="Test AI Dynamo workload",
+            test_template_name="AIDynamo",
+            cmd_args=AIDynamoCmdArgs(
+                docker_image_url="worker:2",
+                dynamo=AIDynamoArgs(model="new-model"),
+                dgd_template=base_tr.output_path / "template.yaml",
+            ),
+        )
+        return AIDynamoKubernetesJsonGenStrategy(k8s_system, base_tr)
+
+    @staticmethod
+    def write(json_gen: AIDynamoKubernetesJsonGenStrategy, graph: object) -> None:
+        (json_gen.test_run.output_path / "template.yaml").write_text(yaml.safe_dump(graph))
+
+    def test_sets_only_worker_image_and_model(self, template_gen: AIDynamoKubernetesJsonGenStrategy) -> None:
+        self.write(template_gen, self.GRAPH)
+        expected = copy.deepcopy(self.GRAPH)
+        main = expected["spec"]["components"][1]["podTemplate"]["spec"]["containers"][1]
+        main.update(image="worker:2", args=["--model", "new-model", "--mode", "decode"])
+
+        with patch.object(KubernetesSystem, "resolve_cni_networks") as resolve_cni_networks:
+            assert template_gen.gen_json() == expected
+
+        resolve_cni_networks.assert_not_called()
+        stored = (template_gen.test_run.output_path / template_gen.DEPLOYMENT_FILE_NAME).read_text()
+        assert yaml.safe_load(stored) == expected
+
+    def test_model_mismatch(self, template_gen: AIDynamoKubernetesJsonGenStrategy) -> None:
+        graph = copy.deepcopy(self.GRAPH)
+        main = graph["spec"]["components"][1]["podTemplate"]["spec"]["containers"][1]
+        for valid in (
+            ["--mode", "decode"],
+            ["--model=new-model"],
+            ["--model=/weights", "--served-model-name", "new-model"],
+            ["--model=$(MODEL)"],
+        ):
+            main["args"] = valid
+            self.write(template_gen, graph)
+            rendered = template_gen.gen_json()["spec"]["components"][1]["podTemplate"]["spec"]["containers"][1]
+            assert rendered["args"] == valid
+
+        main["args"] = ["--mode", "decode", "--model=m"]
+        self.write(template_gen, graph)
+        with pytest.raises(ValueError, match="--model=m differs"):
+            template_gen.gen_json()
+
+    def test_null_args(self, template_gen: AIDynamoKubernetesJsonGenStrategy) -> None:
+        graph = copy.deepcopy(self.GRAPH)
+        main = graph["spec"]["components"][1]["podTemplate"]["spec"]["containers"][1]
+        main["args"] = None
+        self.write(template_gen, graph)
+
+        main["image"] = "worker:2"
+        assert template_gen.gen_json() == graph
+
+    def test_dgd_name(self, template_gen: AIDynamoKubernetesJsonGenStrategy) -> None:
+        self.write(template_gen, self.GRAPH)
+        cast(AIDynamoTestDefinition, template_gen.test_run.test).cmd_args.dgd_name = "other"
+
+        assert template_gen.gen_json()["metadata"] == {"name": "other", "labels": {"team": "a"}}
+
+    @pytest.mark.parametrize(
+        "graph, error",
+        [
+            (["not", "a", "graph"], "must contain one"),
+            ({**GRAPH, "apiVersion": "nvidia.com/v1alpha1"}, "must contain one"),
+            ({**GRAPH, "kind": "Pod"}, "must contain one"),
+            ({**GRAPH, "metadata": {"generateName": "graph-"}}, "no metadata.name"),
+            ({**GRAPH, "spec": {"components": []}}, "no worker"),
+            ({**GRAPH, "spec": {"components": [{"name": "decode", "type": "decode"}]}}, "no 'main' container"),
+        ],
+        ids=["not-a-mapping", "version", "kind", "name", "workers", "main-container"],
+    )
+    def test_invalid_template(self, template_gen: AIDynamoKubernetesJsonGenStrategy, graph: object, error: str) -> None:
+        self.write(template_gen, graph)
+        with pytest.raises(ValueError, match=error):
+            template_gen.gen_json()
+
+    @pytest.mark.parametrize("attribute, value", [("iterations", 2), ("step", 1)])
+    def test_repeated_runs_are_rejected(
+        self, template_gen: AIDynamoKubernetesJsonGenStrategy, attribute: str, value: int
+    ) -> None:
+        self.write(template_gen, self.GRAPH)
+        setattr(template_gen.test_run, attribute, value)
+        with pytest.raises(ValueError, match="neither iterations nor DSE"):
+            template_gen.gen_json()
+
+    @pytest.mark.parametrize("fields", [{"dgd_name": "graph"}, {"dgd_name": "Bad_Name", "dgd_template": "graph.yaml"}])
+    def test_invalid_dgd_name(self, fields: dict[str, str]) -> None:
+        with pytest.raises(ValidationError, match="dgd_name"):
+            AIDynamoCmdArgs.model_validate({"docker_image_url": "worker:2", "dynamo": {}, **fields})
