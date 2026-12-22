@@ -19,8 +19,9 @@
 Seed a standalone DRAM Guard from one worker, empty the worker's own copies, then read from the Guard.
 
 The clear-and-invalidate step follows dram-guard ruling C: one Worker, Dynamo's clear_kv_blocks plus a KVCR
-kv.invalidate hint for the seeded native hashes, each sent once, then a read served from the Guard. The four claims
-are scored from this run's own artifacts; a claim the evidence does not prove is recorded MISSING.
+kv.invalidate hint for the seeded native hashes, each sent once per pair, then a read served from the Guard and a cold
+control. With pairs > 1 the clear, invalidate, warm read and a fresh cold control repeat for each later pair. The four
+claims are scored from this run's own artifacts; a claim the evidence does not prove is recorded MISSING.
 """
 
 from __future__ import annotations
@@ -28,7 +29,9 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import math
 import re
+import statistics
 import subprocess
 import time
 import unicodedata
@@ -36,7 +39,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cloudai.systems.kubernetes.kubernetes_job import RUN_ID_LABEL
 
@@ -57,6 +60,16 @@ class DriverArgs(BaseModel):
     metrics_port: int = Field(default=9090, ge=1, le=65535)
     block_size: int = Field(default=64, gt=0, le=128)
     warmup_requests: int = Field(default=36, ge=0, le=100)
+    # The measured prompt is seed_blocks full blocks plus one token; a pair is a Guard-served read and a cold control.
+    seed_blocks: int = Field(default=4, gt=0, le=128)
+    pairs: int = Field(default=1, ge=1, le=64)
+
+    @model_validator(mode="after")
+    def _bounded_prompt(self) -> DriverArgs:
+        # The capture passes two prompts in one exec argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN).
+        if self.seed_blocks * self.block_size > 8192:
+            raise ValueError("seed_blocks * block_size must be at most 8192 tokens")
+        return self
 
 
 _OWNER = r"[0-9a-f]{32}:[0-9a-f]{32}/[0-9a-f]{16}/[0-9a-f]{32}"
@@ -445,11 +458,58 @@ if len(content) > 8 * 1024 * 1024:
 print(content, end="")
 """
 
-_REQUEST = (
+# One streamed probe request. ttft_ms is the time to the first data event that carries a choice (a one-token reply
+# may decode to empty text); elapsed_ms is the time to the end of the stream, the same one request, so the probe's
+# scrape bracket still holds exactly one request. The body is the stream reassembled into the non-streaming shape
+# (Dynamo builds both from one delta generator; include_usage adds the usage-only chunk with prompt_tokens_details).
+_STREAM = (
     _HTTP
     + """
-result = call("/v1/completions", data["request"], data["request_id"])
-print(json.dumps(result), flush=True)
+connection = http.client.HTTPConnection(data["host"], data["port"], timeout=float(limit))
+start = time.monotonic()
+ttft, chunks, size, done = None, [], 0, False
+try:
+    connection.request("POST", "/v1/completions", json.dumps(data["request"]),
+                       {"Content-Type": "application/json", "X-Request-ID": data["request_id"]})
+    with connection.getresponse() as response:
+        status, headers = response.status, response.getheaders()
+        while line := response.readline(4 * 1024 * 1024 + 1):
+            size += len(line)
+            if size > 4 * 1024 * 1024:
+                sys.exit("HTTP response is not a bounded success")
+            line = line.strip()
+            if status != 200:
+                chunks.append(line.decode(errors="replace"))
+                continue
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                done = True
+                break
+            chunk = json.loads(payload)
+            if ttft is None and chunk.get("choices"):
+                ttft = (time.monotonic() - start) * 1000
+            chunks.append(chunk)
+        elapsed = (time.monotonic() - start) * 1000
+finally:
+    connection.close()
+if status != 200 or not done or any(not isinstance(c, dict) or c.get("error") for c in chunks):
+    print(json.dumps({"error": {"status": status, "headers": headers, "chunks": chunks}}), flush=True)
+    sys.exit("HTTP response is not a bounded success")
+choices = {}
+for chunk in chunks:
+    for choice in chunk.get("choices") or []:
+        merged = choices.setdefault(choice["index"], {"text": "", "index": choice["index"], "finish_reason": None})
+        merged["text"] += choice.get("text") or ""
+        merged["finish_reason"] = choice.get("finish_reason") or merged["finish_reason"]
+usage = [c["usage"] for c in chunks if c.get("usage")]
+if ttft is None or not choices or len(usage) != 1 or len({c.get("id") for c in chunks}) != 1:
+    sys.exit("inference stream did not carry one id, successful choices and one usage chunk")
+body = {"id": chunks[0]["id"], "object": "text_completion", "created": chunks[0].get("created"),
+        "model": chunks[0].get("model"), "choices": [choices[i] for i in sorted(choices)], "usage": usage[0]}
+print(json.dumps({"status": status, "headers": headers, "elapsed_ms": elapsed, "ttft_ms": ttft,
+                  "chunks": len(chunks), "body": json.dumps(body)}), flush=True)
 """
 )
 
@@ -743,12 +803,12 @@ def _probe(
     worker: dict,
     stage: str,
     prompt: list[int],
-) -> float:
+) -> dict[str, float]:
     data = {"host": worker["ip"], "port": args.metrics_port}
     _exec(
         ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-before.prom", retries=_READ_RETRIES
     )
-    request = _request(args, prompt)
+    request = {**_request(args, prompt), "stream": True, "stream_options": {"include_usage": True}}
     _save(ctx, f"{stage}-request.json", request)
     _same(ctx, args.frontend_component, frontend)
     raw = _exec(
@@ -756,7 +816,7 @@ def _probe(
         worker,
         args.worker_component,
         "seed-client",
-        _REQUEST,
+        _STREAM,
         {"host": frontend["ip"], "port": args.frontend_port, "request": request, "request_id": f"{ctx.run_id}-{stage}"},
         f"{stage}-response.json",
     )
@@ -765,7 +825,8 @@ def _probe(
         ctx, worker, args.worker_component, "seed-client", _METRICS, data, f"{stage}-after.prom", retries=_READ_RETRIES
     )
     _log_to(ctx, worker, args.worker_component, "main", f"{stage}-consumer.log")
-    return float(json.loads(raw)["elapsed_ms"])
+    result = json.loads(raw)
+    return {"ttft_ms": float(result["ttft_ms"]), "elapsed_ms": float(result["elapsed_ms"])}
 
 
 # One direct dispatch to the run's singleton Worker, sent once (r24 clear/invalidate operator, ruling C).
@@ -856,10 +917,11 @@ def _clear_and_invalidate(
     producer: _Producer,
     hashes: list[int],
     carrier: list[int],
+    suffix: str = "",
 ) -> None:
     """Empty the Worker's own copies of the seeded blocks; each dispatch is sent once and never replayed."""
     scope = _fence(ctx, args, worker, producer)
-    _save(ctx, "clear-scope.json", scope)
+    _save(ctx, f"clear-scope{suffix}.json", scope)
     component, target = args.worker_component, producer.worker_id
     endpoint = scope["runtime_namespace"] + ".backend."
     clear = _exec(
@@ -869,7 +931,7 @@ def _clear_and_invalidate(
         "seed-client",
         _DISPATCH,
         {"endpoint": endpoint + "clear_kv_blocks", "worker_id": target, "mode": "clear", "payload": {}},
-        "clear-result.jsonl",
+        f"clear-result{suffix}.jsonl",
     )
     lines = clear.splitlines()
     if (
@@ -878,7 +940,7 @@ def _clear_and_invalidate(
         or json.loads(lines[1]) != {"mode": "clear", "target": target, "reply_count": 1}
     ):
         raise RuntimeError("clear_kv_blocks did not return exactly one success from the run's Worker.")
-    message_id = f"{ctx.run_id}-guard-invalidate"
+    message_id = f"{ctx.run_id}-guard-invalidate{suffix}"
     envelope = {
         "model": args.model,
         "token_ids": carrier,
@@ -898,7 +960,7 @@ def _clear_and_invalidate(
             ],
         },
     }
-    _save(ctx, "invalidate-envelope.json", envelope)
+    _save(ctx, f"invalidate-envelope{suffix}.json", envelope)
     reply = _exec(
         ctx,
         worker,
@@ -906,7 +968,7 @@ def _clear_and_invalidate(
         "seed-client",
         _DISPATCH,
         {"endpoint": endpoint + "generate", "worker_id": target, "mode": "invalidate", "payload": envelope},
-        "invalidate-result.jsonl",
+        f"invalidate-result{suffix}.jsonl",
     )
     if json.loads(reply.splitlines()[-1]) != {"mode": "invalidate", "target": target, "reply_count": 1}:
         raise RuntimeError("kv.invalidate carrier reply does not identify the run's Worker.")
@@ -926,12 +988,12 @@ def _clear_and_invalidate(
             raise  # the run's own time_limit, not the poll window
     finally:
         if log:
-            _save(ctx, "invalidate-worker.log", log)
+            _save(ctx, f"invalidate-worker{suffix}.log", log)
     if result is None:
         raise RuntimeError("kv.invalidate result never appeared in the Worker log.")
-    _save(ctx, "invalidate-status.txt", result + "\n")
+    _save(ctx, f"invalidate-status{suffix}.txt", result + "\n")
     # The Guard must still list every seeded block after the Worker was emptied.
-    _seed_ack(_cut(ctx, args, frontend, "cleared"), _guard_endpoint(frontend), hashes)
+    _seed_ack(_cut(ctx, args, frontend, f"cleared{suffix}"), _guard_endpoint(frontend), hashes)
 
 
 def _guard_producer(ctx: DriverContext, args: DriverArgs, frontend: dict, worker: dict, producer: _Producer) -> dict:
@@ -1442,7 +1504,8 @@ def _claims(
         return delivery
 
     guard = claim("Guard served", logs, served)
-    # Evidence only, no verdict: the warm route's router overlap_blocks (4 would mean the emptying missed the router).
+    # Evidence only, no verdict: the warm route's router overlap_blocks (seed_blocks would mean the emptying missed the
+    # router).
     try:
         guard["warm_route_overlap_blocks"] = _route(ctx, "warm", worker_id).get("overlap_blocks", "absent")
     except (ValueError, KeyError, TypeError, OSError):
@@ -1464,6 +1527,139 @@ def _claims(
         "P50/P90 across repeated seed-clear-read cycles",
     }
     return [survived, guard, reused, latency]
+
+
+def _pair_valid(ctx: DriverContext, worker_id: int, pair: int, hashes: list[int], size: int) -> None:
+    """
+    Raise ValueError unless pair >= 1 was a Guard-served warm read and a cold control, from its own scrapes.
+
+    Pair 0 is scored by the Guard served and consumer reused claims instead. Here the warm read must load every seeded
+    block externally with no local or primary-tier hit, the KVCR tier must serve every block with no local_deliver and
+    one remote_deliver must succeed on the verified Worker; the cold control must hit nothing.
+    """
+    who, warm, cold = _identity(worker_id), f"warm-p{pair}", f"cold-p{pair}"
+    hits = _deltas(ctx, warm, who)
+    _require(
+        hits["prefix_cache_hits"] == 0 and hits["external_prefix_cache_hits"] == len(hashes) * size,
+        f"pair {pair} warm read was not every seeded block loaded externally with zero local hits: {hits}",
+    )
+    _require(
+        _tier_delta(ctx, warm, "kv_offload_tiering_chunk_hits_total", tier="0:primary", **who) == 0
+        and _tier_delta(ctx, warm, "kv_offload_tiering_chunk_hits_total", tier="1:kvcr", **who) == len(hashes),
+        f"pair {pair} warm read was not served by the KVCR tier alone",
+    )
+    _local_deliver(ctx, warm)
+    _remote_deliver(ctx, warm, who)
+    hits = _deltas(ctx, cold, who)
+    _require(
+        hits["prefix_cache_hits"] == 0 and hits["external_prefix_cache_hits"] == 0,
+        f"pair {pair} cold control was not cold: {hits}",
+    )
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """Linear interpolation between closest ranks (numpy's default); None for no values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * q
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _median_ci(values: list[float], level: float = 0.95) -> dict | None:
+    """
+    Distribution-free confidence interval for the median from order statistics.
+
+    The interval is [x_(k), x_(n+1-k)] (1-indexed) for the largest k whose coverage 1 - 2 P(Binomial(n, 1/2) <= k-1)
+    is at least level; None when even [min, max] covers less (n < 6 at 95%).
+    """
+    ordered, n = sorted(values), len(values)
+    result, tail = None, 0
+    for k in range(1, (n + 1) // 2 + 1):
+        tail += math.comb(n, k - 1)
+        coverage = 1 - 2 * tail / 2**n
+        if coverage < level:
+            break
+        result = {"low": ordered[k - 1], "high": ordered[n - k], "coverage": coverage, "method": "order statistic"}
+    return result
+
+
+def _latency(requests: list[dict], pairs: int) -> dict:
+    """Summarise the valid pairs' probes: per kind P50/P90, and cold - warm TTFT per pair (positive: warm faster)."""
+    valid = [r for r in requests if r["valid"]]
+    summary: dict[str, Any] = {}
+    for kind in ("warm", "cold"):
+        rows = [r for r in valid if r["kind"] == kind]
+        summary[f"n_{kind}"] = len(rows)
+        for metric in ("ttft_ms", "elapsed_ms"):
+            values = [r[metric] for r in rows]
+            summary[f"{kind}_{metric}"] = {"p50": _percentile(values, 0.5), "p90": _percentile(values, 0.9)}
+    # Every requested probe not in a valid pair: failed, never sent after an earlier failure, or in an invalid pair.
+    summary["n_failed"] = 2 * pairs - summary["n_warm"] - summary["n_cold"]
+    ttft = {(r["pair"], r["kind"]): r["ttft_ms"] for r in valid}
+    diffs = [ttft[(p, "cold")] - ttft[(p, "warm")] for p in sorted({p for p, _ in ttft}) if (p, "warm") in ttft]
+    summary["paired_ttft_diff_ms"] = {
+        "definition": "cold - warm ttft_ms per valid pair; positive means the Guard-served read was faster",
+        "n": len(diffs),
+        "median": statistics.median(diffs) if diffs else None,
+        "ci95": _median_ci(diffs),
+    }
+    return summary
+
+
+def _latency_claim(summary: dict, evidence: list[str]) -> dict:
+    """For pairs > 1: PROVEN only with at least 8 valid pairs whose median-difference 95% CI is above 0."""
+    paired = summary["paired_ttft_diff_ms"]
+    ci = paired["ci95"]
+    proven = paired["n"] >= 8 and ci is not None and ci["low"] > 0
+    return {
+        "claim": "latency improved",
+        "status": "PROVEN" if proven else "MISSING",
+        "evidence": evidence,
+        "detail": {
+            "rule": "PROVEN only with at least 8 valid pairs and a 95% CI of the median cold - warm TTFT above 0",
+            **summary,
+        },
+    }
+
+
+def _later_pairs(
+    ctx: DriverContext,
+    args: DriverArgs,
+    frontend: dict,
+    worker: dict,
+    producer: _Producer,
+    hashes: list[int],
+    carrier: list[int],
+    measured: list[int],
+    probes: list[dict],
+) -> tuple[set[int], str | None]:
+    """
+    Run pairs 1..pairs-1, appending each completed probe to probes; return the valid pairs and why the loop stopped.
+
+    Each later pair repeats pair 0's clear and invalidate before its warm read: the previous warm read left the seeded
+    blocks in the Worker's own caches, so without it a later warm read would be a local hit, not the Guard's. Each pair
+    is validated from its own scrapes; a failure stops the loop but keeps pair 0's proofs.
+    """
+    valid: set[int] = set()
+    for pair in range(1, args.pairs):
+        try:
+            _clear_and_invalidate(ctx, args, frontend, worker, producer, hashes, carrier, f"-p{pair}")
+            # Pair i's cold prompt starts one token after pair i-1's, so its first block, hence its whole block chain
+            # (block hashes chain on the parent), differs from every other prompt's.
+            cold = list(range(3000 + pair, 3000 + pair + len(measured)))
+            for kind, prompt in (("warm", measured), ("cold", cold)):
+                stage = f"{kind}-p{pair}"
+                probes.append(
+                    {"pair": pair, "kind": kind, "stage": stage, **_probe(ctx, args, frontend, worker, stage, prompt)}
+                )
+            _pair_valid(ctx, producer.worker_id, pair, hashes, args.block_size)
+            valid.add(pair)
+        except Exception as error:  # e.g. the run's time_limit: score what completed
+            return valid, f"pair {pair}: {type(error).__name__}: {error}"
+    return valid, None
 
 
 _CLAIMS = ("cache survived", "Guard served", "consumer reused", "latency improved")
@@ -1506,11 +1702,12 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
     _guard_producer(ctx, args, frontend, worker, producer)
 
     size = args.block_size
-    count = 4 * size + 1
+    count = args.seed_blocks * size + 1
     measured = list(range(1000, 1000 + count))
     primer = list(range(2000, 2000 + count))
     cold = list(range(3000, 3000 + count))
-    # The invalidate carrier must share no block with measured, primer, cold or warmup (4000..).
+    # The invalidate carrier must share no block with measured, primer, cold or warmup (4000..). Past 1000 tokens the
+    # ranges overlap, but block hashes chain on the parent, so distinct first blocks keep every chain distinct.
     carrier = list(range(5000, 5000 + count))
     frontend_http = {"host": frontend["ip"], "port": args.frontend_port}
     if args.warmup_requests:
@@ -1552,11 +1749,24 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
     _same(ctx, args.worker_component, worker)
     _same(ctx, args.frontend_component, frontend)
     _clear_and_invalidate(ctx, args, frontend, worker, producer, hashes, carrier)
-    warm_ms = _probe(ctx, args, frontend, worker, "warm", measured)
-    cold_ms = _probe(ctx, args, frontend, worker, "cold", cold)
+    warm = _probe(ctx, args, frontend, worker, "warm", measured)
+    cold_0 = _probe(ctx, args, frontend, worker, "cold", cold)
     _cut(ctx, args, frontend, "after")
-    elapsed = {"warm": warm_ms, "cold": cold_ms}
+    elapsed = {"warm": warm["elapsed_ms"], "cold": cold_0["elapsed_ms"]}
+    probes = [
+        {"pair": 0, "kind": "warm", "stage": "warm", **warm},
+        {"pair": 0, "kind": "cold", "stage": "cold", **cold_0},
+    ]
+    valid, stopped = _later_pairs(ctx, args, frontend, worker, producer, hashes, carrier, measured, probes)
     claims = _claims(ctx, args, producer.worker_id, _guard_endpoint(frontend), hashes, count, elapsed)
+    # Pair 0 is valid when its Guard served and consumer reused claims are both PROVEN.
+    if claims[1]["status"] == claims[2]["status"] == "PROVEN":
+        valid.add(0)
+    for probe in probes:
+        probe["valid"] = probe["pair"] in valid
+    summary = _latency(probes, args.pairs)
+    if args.pairs > 1:
+        claims[3] = _latency_claim(summary, [f"{p['stage']}-response.json" for p in probes])
     _save(ctx, "four-claims.json", claims)
     _save(
         ctx,
@@ -1567,5 +1777,13 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
             "http_elapsed_ms": elapsed,
             "guard_kv_producer": "guard-kv-producer.json",
             "claims": "four-claims.json",
+            # Additive (r5).
+            "timing": "one streamed request per probe: ttft_ms to the first data event with a choice, elapsed_ms "
+            "(and http_elapsed_ms) to the end of the same stream",
+            "prompt_tokens": count,
+            "pairs_requested": args.pairs,
+            "pairs_stopped": stopped,
+            "requests": probes,
+            **summary,
         },
     )

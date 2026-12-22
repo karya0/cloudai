@@ -165,8 +165,9 @@ def _patch_run(monkeypatch, seed=None):
     monkeypatch.setattr(dram_guard, "_seed", seed or Mock())
     monkeypatch.setattr(dram_guard, "_guard_producer", Mock())
     monkeypatch.setattr(dram_guard, "_clear_and_invalidate", Mock())
-    monkeypatch.setattr(dram_guard, "_claims", Mock(return_value=[]))
-    probe = Mock(return_value=1.0)
+    claims = [{"claim": name, "status": "MISSING"} for name in dram_guard._CLAIMS]
+    monkeypatch.setattr(dram_guard, "_claims", Mock(side_effect=lambda *_: [dict(c) for c in claims]))
+    probe = Mock(return_value={"ttft_ms": 1.0, "elapsed_ms": 2.0})
     monkeypatch.setattr(dram_guard, "_probe", probe)
     return worker, probe, wait
 
@@ -550,7 +551,8 @@ def _replay(monkeypatch, tmp_path, edits=None):
     }
     feed = json.dumps(json.loads(_fixture(_R35 / "confirmed-feed.json"))["cut"])
     # r35's client saved start and end, not the driver's elapsed_ms (end - start = 87.253 ms).
-    warm = {**json.loads(_fixture(_R35 / "consumer-response.json")), "elapsed_ms": 87.253}
+    warm = {**json.loads(_fixture(_R35 / "consumer-response.json")), "elapsed_ms": 87.253, "ttft_ms": 80.0}
+    cold = {**json.loads(_fixture(_R2_COLD / "response.json")), "ttft_ms": 20.0}
     responses = {
         "native-frames.jsonl": "",
         "seed-result.jsonl": json.dumps({"seed_target": _R35_WORKER, "message_id": "replay-guard-seed"}),
@@ -564,7 +566,7 @@ def _replay(monkeypatch, tmp_path, edits=None):
         "cold-before.prom": _fixture(_R2_COLD / "metrics-before.prom"),
         "cold-after.prom": _fixture(_R2_COLD / "metrics-after.prom"),
         "warm-response.json": json.dumps(warm),
-        "cold-response.json": _fixture(_R2_COLD / "response.json"),
+        "cold-response.json": json.dumps(cold),
     }
     for key, edit in (edits or {}).items():
         target = logs if key in logs else responses
@@ -1260,3 +1262,166 @@ def test_dispatch_sends_once_to_the_one_listed_worker(monkeypatch, capsys):
 
     assert client.sent == [({}, 7)]
     assert '"reply_count": 1' in capsys.readouterr().out
+
+
+def _capture_prompt(monkeypatch, tmp_path, **args):
+    _patch_run(monkeypatch)
+    dram_guard.run(_ctx(tmp_path), dram_guard.DriverArgs(warmup_requests=0, **args))
+    return json.loads((tmp_path / "capture-requests.json").read_text())["request"]["prompt"]
+
+
+def test_defaults_keep_the_four_block_prompt_and_one_pair(monkeypatch, tmp_path):
+    args = dram_guard.DriverArgs()
+    assert (args.seed_blocks, args.pairs) == (4, 1)
+    assert _capture_prompt(monkeypatch, tmp_path) == list(range(1000, 1257))
+    probe = cast(Mock, dram_guard._probe)
+    assert [c.args[4] for c in probe.call_args_list] == ["warm", "cold"]
+    assert len(probe.call_args_list[1].args[5]) == 257
+    result = json.loads((tmp_path / "dram-guard-result.json").read_text())
+    assert result["http_elapsed_ms"] == {"warm": 2.0, "cold": 2.0}
+    assert [(r["pair"], r["kind"]) for r in result["requests"]] == [(0, "warm"), (0, "cold")]
+    # The mocked claims leave Guard served MISSING, so pair 0 is not valid and the latency claim keeps its r4 form.
+    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (0, 0, 2)
+    latency = json.loads((tmp_path / "four-claims.json").read_text())[3]
+    assert latency == {"claim": "latency improved", "status": "MISSING"}
+
+
+def test_seed_blocks_sets_the_prompt_length(monkeypatch, tmp_path):
+    assert len(_capture_prompt(monkeypatch, tmp_path, seed_blocks=128)) == 8193
+
+
+def test_driver_args_forbid_unknown_fields_and_bound_the_prompt():
+    with pytest.raises(ValueError, match="extra"):
+        dram_guard.DriverArgs(seed_block=8)
+    with pytest.raises(ValueError, match="8192"):
+        dram_guard.DriverArgs(seed_blocks=128, block_size=128)
+    for bad in ({"pairs": 0}, {"pairs": 65}, {"seed_blocks": 0}):
+        with pytest.raises(ValueError):
+            dram_guard.DriverArgs(**bad)
+
+
+def test_pairs_reclear_before_each_warm_read_and_stop_on_an_invalid_pair(monkeypatch, tmp_path):
+    _patch_run(monkeypatch)
+    valid = Mock(side_effect=[None, ValueError("pair 2 warm read was not served by the KVCR tier alone")])
+    monkeypatch.setattr(dram_guard, "_pair_valid", valid)
+    dram_guard.run(_ctx(tmp_path), dram_guard.DriverArgs(warmup_requests=0, pairs=4))
+
+    clears = cast(Mock, dram_guard._clear_and_invalidate).call_args_list
+    assert [c.args[7:] for c in clears] == [(), ("-p1",), ("-p2",)]
+    probes = cast(Mock, dram_guard._probe).call_args_list
+    assert [c.args[4] for c in probes] == ["warm", "cold", "warm-p1", "cold-p1", "warm-p2", "cold-p2"]
+    colds = [c.args[5] for c in probes if c.args[4].startswith("cold")]
+    assert [p[0] for p in colds] == [3000, 3001, 3002] and {len(p) for p in colds} == {257}
+    result = json.loads((tmp_path / "dram-guard-result.json").read_text())
+    assert [r["valid"] for r in result["requests"]] == [False, False, True, True, False, False]
+    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (1, 1, 6)
+    assert result["pairs_stopped"].startswith("pair 2: ValueError")
+    latency = json.loads((tmp_path / "four-claims.json").read_text())[3]
+    assert latency["status"] == "MISSING" and latency["detail"]["paired_ttft_diff_ms"]["n"] == 1
+
+
+def test_latency_stats_on_a_fixed_list():
+    values = [float(v) for v in range(1, 11)]
+    assert dram_guard._percentile(values, 0.5) == 5.5
+    assert dram_guard._percentile(values, 0.9) == pytest.approx(9.1)
+    assert dram_guard._percentile([], 0.5) is None
+    # n=10: k=2 covers 1 - 2*11/1024 = 0.9785; k=3 covers 0.8906 < 0.95.
+    assert dram_guard._median_ci(values) == {
+        "low": 2.0,
+        "high": 9.0,
+        "coverage": pytest.approx(1 - 22 / 1024),
+        "method": "order statistic",
+    }
+    assert dram_guard._median_ci(values[:5]) is None  # [min, max] covers 0.9375
+    rows = [
+        {"pair": p, "kind": k, "ttft_ms": t, "elapsed_ms": t + 1, "valid": True}
+        for p in range(8)
+        for k, t in (("warm", 10.0 + p), ("cold", 30.0 + 2 * p))
+    ]
+    summary = dram_guard._latency(rows, 8)
+    assert (summary["n_warm"], summary["n_cold"], summary["n_failed"]) == (8, 8, 0)
+    assert summary["warm_ttft_ms"]["p50"] == 13.5
+    paired = summary["paired_ttft_diff_ms"]
+    assert (paired["n"], paired["median"], paired["ci95"]["low"], paired["ci95"]["high"]) == (8, 23.5, 20.0, 27.0)
+    assert dram_guard._latency_claim(summary, [])["status"] == "PROVEN"
+    for row in rows[:6]:
+        row["valid"] = False
+    assert dram_guard._latency_claim(dram_guard._latency(rows, 8), [])["status"] == "MISSING"
+
+
+def test_stream_script_reassembles_the_non_streaming_body(tmp_path):
+    import http.server
+    import threading
+
+    chunks = [
+        {"id": "cmpl-r", "created": 1, "model": "m", "choices": [{"index": 0, "text": "", "finish_reason": None}]},
+        {"id": "cmpl-r", "created": 1, "model": "m", "choices": [{"index": 0, "text": "D", "finish_reason": "length"}]},
+        {"id": "cmpl-r", "created": 1, "model": "m", "choices": [], "usage": {"prompt_tokens": 257}},
+    ]
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("X-Request-ID", self.headers["X-Request-ID"])
+            self.end_headers()
+            for chunk in chunks:
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        data = {"host": "127.0.0.1", "port": server.server_port, "request": {"stream": True}, "request_id": "r-warm"}
+        out = subprocess.run(
+            [sys.executable, "-c", dram_guard._EXEC + dram_guard._STREAM, "pod-uid", "30", json.dumps(data)],
+            env={"POD_UID": "pod-uid"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout
+    finally:
+        server.shutdown()
+    result = json.loads(out)
+    assert 0 < result["ttft_ms"] <= result["elapsed_ms"] and result["chunks"] == 3
+    body = json.loads(result["body"])
+    assert body["id"] == "cmpl-r" and body["usage"] == {"prompt_tokens": 257}
+    assert body["choices"] == [{"text": "D", "index": 0, "finish_reason": "length"}]
+
+
+def _pair_scrapes(tmp_path, pair, edit=None):
+    """A later pair's scrapes: r35's warm read (with the r3 tier counters) and r2's cold control."""
+    warm_after = _fixture(_R35 / "metrics-after.prom") + _tier("4.0", "2.9360128e+07")
+    files = {
+        f"warm-p{pair}-before.prom": _fixture(_R35 / "metrics-before.prom") + _tier(0, 0),
+        f"warm-p{pair}-after.prom": edit(warm_after) if edit else warm_after,
+        f"cold-p{pair}-before.prom": _fixture(_R2_COLD / "metrics-before.prom"),
+        f"cold-p{pair}-after.prom": _fixture(_R2_COLD / "metrics-after.prom"),
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+
+
+def test_pair_valid_scores_a_later_pair_from_its_own_scrapes(tmp_path):
+    _pair_scrapes(tmp_path, 1)
+    dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 1, _R24_HASHES, 64)
+
+
+@pytest.mark.parametrize(
+    "edit, reason",
+    [
+        (_metric("external_prefix_cache_hits_total", 300.0), "loaded externally"),
+        (_metric("tiering_chunk_hits_total", 3.0), "KVCR tier alone"),
+        (_metric('scope="local_deliver"', 2.0), "rose by 1"),
+        (_drop('scope="remote_deliver"'), "did not rise by one successful"),
+    ],
+)
+def test_pair_valid_rejects_a_warm_read_the_guard_did_not_serve(tmp_path, edit, reason):
+    _pair_scrapes(tmp_path, 2, edit)
+    with pytest.raises(ValueError, match=reason):
+        dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 2, _R24_HASHES, 64)
