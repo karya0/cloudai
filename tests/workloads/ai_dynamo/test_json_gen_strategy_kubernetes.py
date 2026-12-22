@@ -278,6 +278,50 @@ class TestDynamoCniNetworking:
             assert svc["extraPodSpec"]["hostNetwork"] is True
 
 
+class TestUnsupportedAIPerfOptions:
+    @staticmethod
+    def gen_json(
+        k8s_system: KubernetesSystem, tr: TestRun, markers: dict[str, Any] | None = None, **cmd_args: Any
+    ) -> dict[Any, Any]:
+        tr.output_path.mkdir(parents=True)
+        tr.test = AIDynamoTestDefinition(
+            name="test_dynamo",
+            description="Test AI Dynamo workload",
+            test_template_name="AIDynamo",
+            cmd_args=AIDynamoCmdArgs.model_validate({"docker_image_url": "image", "dynamo": {}, **cmd_args}),
+            **(markers or {}),
+        )
+        return AIDynamoKubernetesJsonGenStrategy(k8s_system, tr).gen_json()
+
+    @pytest.mark.parametrize(
+        "cmd_args, option",
+        [
+            ({"workloads": "genai_perf.sh,aiperf.sh"}, "more than one benchmark"),
+            ({"aiperf_phases": [{"name": "p"}]}, "aiperf_phases"),
+            ({"aiperf": {"setup_cmd": "true"}}, "aiperf.setup_cmd"),
+            ({"aiperf": {"args": {"server-metrics": "auto"}}}, "server-metrics"),
+            ({"aiperf": {"report_name": "results"}}, "aiperf.report_name other than 'aiperf_report.csv' with AIPerf"),
+            ({"aiperf": {"artifact_dir_name": "results"}}, "aiperf.artifact_dir_name other than 'aiperf_artifacts'"),
+            ({"markers": {"success_marker": "results"}}, "success_marker other than 'success-marker.txt'"),
+            ({"markers": {"failure_marker": "results"}}, "failure_marker other than 'failure-marker.txt'"),
+            ({"aiperf_accuracy": {"cli": ""}}, "aiperf_accuracy"),
+            ({"aiperf_accuracy": {"cli": ""}, "workloads": "genai_perf.sh"}, "aiperf_accuracy"),
+        ],
+    )
+    def test_rejected(self, k8s_system: KubernetesSystem, base_tr: TestRun, cmd_args: dict, option: str) -> None:
+        with pytest.raises(ValueError, match=f"Not supported on Kubernetes: .*{option}"):
+            self.gen_json(k8s_system, base_tr, **{"workloads": "aiperf.sh", **cmd_args})
+
+    def test_default_output_names_are_accepted(self, k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+        assert self.gen_json(k8s_system, base_tr, workloads="aiperf.sh")["kind"] == "DynamoGraphDeployment"
+
+    def test_aiperf_rules_do_not_affect_genai_perf(self, k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+        markers = {"success_marker": "marker", "failure_marker": "failure"}
+        aiperf = {"setup_cmd": "true", "report_name": "results", "artifact_dir_name": "results"}
+        deployment = self.gen_json(k8s_system, base_tr, markers, aiperf_phases=[{"name": "p"}], aiperf=aiperf)
+        assert deployment["kind"] == "DynamoGraphDeployment"
+
+
 class TestDgdTemplate:
     GRAPH: ClassVar[dict[str, Any]] = {
         "apiVersion": "nvidia.com/v1beta1",

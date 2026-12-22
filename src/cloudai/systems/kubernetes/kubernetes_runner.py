@@ -51,7 +51,12 @@ class KubernetesRunner(BaseRunner):
         logging.info(f"Running test: {tr.name}")
         tr.output_path = self.get_job_output_path(tr)
         job_name = tr.name.replace(".", "-").lower()
-        job_spec = self.get_json_gen_strategy(self.system, tr).gen_json()
+        try:
+            job_spec = self.get_json_gen_strategy(self.system, tr).gen_json()
+        except Exception:
+            if self.jobs and self.mode == "run" and tr.step == 0:  # In a sweep, only this trial fails.
+                self.shutdown()  # The error ends the run; do not leave the jobs of other tests running.
+            raise
         job_kind = job_spec.get("kind", "").lower()
         logging.debug(f"Generated JSON string for test {tr.name}: {job_spec}")
 

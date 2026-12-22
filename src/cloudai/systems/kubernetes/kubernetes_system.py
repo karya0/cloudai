@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -25,6 +27,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 if TYPE_CHECKING:
     import kubernetes as k8s
+
+    from cloudai.workloads.ai_dynamo import AIDynamoTestDefinition
 
 from pydantic import Field
 
@@ -51,7 +55,7 @@ class KubernetesSystem(System):
     _core_v1: Optional[k8s.client.CoreV1Api] = None
     _batch_v1: Optional[k8s.client.BatchV1Api] = None
     _custom_objects_api: Optional[k8s.client.CustomObjectsApi] = None
-    _genai_perf_completed: bool = False
+    _benchmark_completed: bool = False
     _kubectl_pin: tuple[str, ...] = ()
     _dry_run: bool = False
 
@@ -361,6 +365,57 @@ class KubernetesSystem(System):
                 return pod.metadata.name
         raise RuntimeError(f"No pod found for the role '{role}'")
 
+    def _run_benchmark(self, job: KubernetesJob) -> None:
+        tdef = cast("AIDynamoTestDefinition", job.test_run.test)
+        if "aiperf.sh" not in tdef.cmd_args.workloads_list:
+            self._run_genai_perf(job)
+            return
+        try:
+            self._run_aiperf(job)
+        except (OSError, ValueError) as e:  # Count it as a failed benchmark, so that the graph is deleted as usual.
+            logging.exception("aiperf failed")
+            output_path, aiperf = job.test_run.output_path, tdef.cmd_args.aiperf
+            for name in (aiperf.report_name, aiperf.artifact_dir_name, tdef.success_marker):
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(output_path / f"{name}-failed", ignore_errors=True)
+                    (output_path / name).rename(output_path / f"{name}-failed")  # Reports do not read this name.
+            with contextlib.suppress(OSError, ValueError):
+                (output_path / tdef.failure_marker).write_text(f"aiperf failed: {e}")
+
+    def _run_aiperf(self, job: KubernetesJob) -> None:
+        """Run aiperf in the frontend pod and lay out its results as on Slurm."""
+        tdef = cast("AIDynamoTestDefinition", job.test_run.test)
+        aiperf = tdef.cmd_args.aiperf
+        output_path = job.test_run.output_path
+        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", job=job)
+        pod_artifacts_path = "/tmp/cloudai/aiperf"
+
+        args = {
+            "url": f"http://localhost:{tdef.cmd_args.dynamo.port}",
+            **tdef.cmd_args.aiperf_profile_args(aiperf, pod_artifacts_path),
+        }
+        exec_cmd = self.kubectl_cmd("exec", "-n", self.default_namespace, frontend_pod, "--", *aiperf.command(args))
+        logging.debug(f"Executing aiperf in pod={frontend_pod} cmd={exec_cmd}")
+        # No timeout: the configured load decides how long this takes, and interrupting the run deletes the graph.
+        with (output_path / "aiperf.log").open("w") as log:
+            exit_code = subprocess.run(exec_cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+
+        artifacts_path = output_path / aiperf.artifact_dir_name
+        cp_cmd = self.kubectl_cmd(
+            "cp", f"{self.default_namespace}/{frontend_pod}:{pod_artifacts_path}", str(artifacts_path)
+        )
+        copied = subprocess.run(cp_cmd, capture_output=True, text=True)
+
+        report_path = artifacts_path / "profile_export_aiperf.csv"
+        if exit_code != 0 or copied.returncode != 0 or not report_path.is_file():
+            raise OSError(
+                f"exit code {exit_code}, see {output_path / 'aiperf.log'}; "
+                f"copying its results: exit code {copied.returncode} {copied.stderr}"
+            )
+
+        shutil.copy(report_path, output_path / aiperf.report_name)
+        (output_path / tdef.success_marker).touch()
+
     def _run_genai_perf(self, job: KubernetesJob) -> None:
         from cloudai.workloads.ai_dynamo.ai_dynamo import AIDynamoTestDefinition
 
@@ -505,7 +560,7 @@ class KubernetesSystem(System):
         return deployment.get("status", {}).get("conditions", [])
 
     def _is_dynamo_graph_deployment_running(self, job: KubernetesJob) -> bool:
-        if self._genai_perf_completed:
+        if self._benchmark_completed:
             return False
 
         if job.uid:
@@ -517,8 +572,8 @@ class KubernetesSystem(System):
                 return self._check_deployment_conditions(conditions)
 
         if self.are_vllm_pods_ready(job):
-            self._run_genai_perf(job)
-            self._genai_perf_completed = True
+            self._run_benchmark(job)
+            self._benchmark_completed = True
 
             # A tracked graph may have sidecars, and then the log API needs a container name.
             container = {"container": "main"} if job.uid else {}
@@ -634,7 +689,7 @@ class KubernetesSystem(System):
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")
 
-        self._genai_perf_completed = False
+        self._benchmark_completed = False
 
     def create_tracked_dgd(self, job_spec: Dict[Any, Any]) -> str:
         """
@@ -681,7 +736,7 @@ class KubernetesSystem(System):
                     raise
                 logging.warning(f"Deleting '{job.name}' failed with status {e.status}; retrying")
             time.sleep(2)
-        self._genai_perf_completed = False
+        self._benchmark_completed = False
 
     def create_job(self, job_spec: Dict[Any, Any], timeout: int = 60, interval: int = 1) -> str:
         """
