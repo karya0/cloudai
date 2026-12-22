@@ -480,6 +480,8 @@ def reap_dgds(
         root_log_file = click.get_current_context().find_root().params.get("log_file")
         if root_log_file:
             _log_file_is_index(root_log_file, index, "the top-level --log-file")
+            # main() skips its default-index check for reap-dgds, so make it here too.
+            _log_file_is_index(root_log_file, None, "the top-level --log-file")
     if reap_log_file is not None:
         setup_logging(str(reap_log_file), click.get_current_context().find_root().params["log_level"], mode="a")
     if mark_done is not None:

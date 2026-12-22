@@ -769,6 +769,19 @@ class TestDeadlineReap:
         assert bad.exit_code == 2 and "must not be the --index" in bad.output
         assert index.read_bytes() == before
 
+    def test_root_log_file_default_index_with_other_index_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default, other = tmp_path / "default.jsonl", tmp_path / "other.jsonl"
+        dgd_runs.save_record(record(tmp_path / "a", T0), default)
+        dgd_runs.save_record(record(tmp_path / "b", T0), other)
+        before = default.read_bytes()
+        monkeypatch.setenv(dgd_runs.INDEX_ENV, str(default))
+        args = ["--log-file", str(default), "reap-dgds", "--index", str(other), "--uid", "missing"]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2 and "must not be the --index" in result.output
+        assert default.read_bytes() == before
+
     def test_index_path_error_is_a_usage_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(dgd_runs.INDEX_ENV, "~nosuchuser-xyz/index.jsonl")
         result = CliRunner().invoke(main, ["--log-file", str(tmp_path / "x.log"), "run"])
