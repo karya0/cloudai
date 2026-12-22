@@ -358,7 +358,7 @@ def _parse_not_before(value: str) -> datetime.datetime:
 
 
 def _same_file(a: Path, b: Path) -> bool:
-    """True when both paths name the same file (symlinks and hard links included)."""
+    """Return whether both paths name the same file (symlinks and hard links included)."""
     try:
         if a.exists() and b.exists():
             return a.samefile(b)
@@ -368,7 +368,7 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _index_paths(index: Path | None) -> list[Path]:
-    """Every run-index path a log file must never name: the explicit --index, the env-configured one, the built-in one."""
+    """List every run-index path a log file must never name (explicit, env-configured and built-in)."""
     from cloudai.systems.kubernetes import dgd_runs
 
     paths = [index, dgd_runs.index_path(), Path(dgd_runs.DEFAULT_INDEX).expanduser()]
@@ -376,10 +376,14 @@ def _index_paths(index: Path | None) -> list[Path]:
 
 
 def _log_file_is_index(log_file: str | Path, index: Path | None, what: str) -> Path:
-    """Return the log path as logging.FileHandler will open it (os.path.abspath, so ".." collapses lexically before any
-    symlink), refusing with a usage error when it is, or cannot be shown not to be, any index path (_index_paths).
+    """
+    Return the log path as logging.FileHandler will open it.
 
-    Called wherever a log handler can open in mode "w": main() for every subcommand but reap-dgds, reap-dgds itself."""
+    Uses os.path.abspath, so ".." collapses lexically before any symlink. Refuses with a usage error when the path is,
+    or cannot be shown not to be, any index path (_index_paths).
+
+    Called wherever a log handler can open in mode "w": main() for every subcommand but reap-dgds, reap-dgds itself.
+    """
     try:
         normalized = Path(os.path.abspath(log_file))
         aliased = any(_same_file(normalized, p) for p in _index_paths(index))
@@ -400,9 +404,13 @@ def _check_reap_args(
     reap_log_file: Path | None,
     index: Path | None = None,
 ) -> Path | None:
-    """Usage errors for reap-dgds, before anything is reaped: empty values, bad combinations, unwritable log file.
+    """
+    Raise usage errors for reap-dgds before anything is reaped.
 
-    Returns the normalized --log-file path (the one value checked, probed and then opened), or None."""
+    Covers empty values, bad combinations and an unwritable log file.
+
+    Returns the normalized --log-file path (the one value checked, probed and then opened), or None.
+    """
     for flag, value in (
         ("--mark-done", mark_done),
         ("--uid", uid),
@@ -481,7 +489,9 @@ def reap_dgds(
     """Delete, by recorded UID only, every ai_dynamo_k8s DGD whose run record is open and past its deadline."""
     from cloudai.systems.kubernetes import dgd_runs
 
-    reap_log_file = _check_reap_args(mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index)
+    reap_log_file = _check_reap_args(
+        mark_done, uid, not_before, reap_now, kube_context, namespace, reap_log_file, index
+    )
     if reap_log_file is None:
         # The top-level handler stays active and opens its file with mode "w", which would truncate the index.
         root_log_file = click.get_current_context().find_root().params.get("log_file")

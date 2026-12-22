@@ -762,8 +762,10 @@ class TestDeadlineReap:
         before = index.read_bytes()
         monkeypatch.setenv(dgd_runs.INDEX_ENV, str(index))
         safe = tmp_path / "safe.log"
-        result = CliRunner().invoke(main, ["--log-file", str(index), "reap-dgds", "--log-file", str(safe)])
+        with patch.object(dgd_runs, "reap", return_value=[]) as reap:
+            result = CliRunner().invoke(main, ["--log-file", str(index), "reap-dgds", "--log-file", str(safe)])
         assert result.exit_code == 0, result.output
+        reap.assert_called_once()
         assert index.read_bytes() == before
         bad = CliRunner().invoke(main, ["--log-file", str(index), "reap-dgds"])
         assert bad.exit_code == 2 and "must not be the --index" in bad.output
