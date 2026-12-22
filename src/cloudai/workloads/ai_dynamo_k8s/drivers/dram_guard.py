@@ -891,20 +891,36 @@ def _fence(ctx: DriverContext, args: DriverArgs, worker: dict, producer: _Produc
     }
 
 
-def _invalidate_result(log: str, message_id: str) -> str | None:
-    """Return the Worker's kv.invalidate result line, None while absent; raise unless COMPLETED and unprotected."""
+_FAILURES = re.compile(r"failures=\{([^}]*)\}")
+_NOT_FOUND = re.compile(r"\s*(\d+): 'not_found'\s*")
+
+
+def _only_not_found(line: str, sent: set[int]) -> bool:
+    """Return True when the line's failures dict is non-empty and lists only sent hashes, each 'not_found'."""
+    # Parsed from the raw line: _FIELD stops at the first space inside the dict.
+    found = _FAILURES.findall(line)
+    if len(found) != 1:
+        return False
+    entries = [_NOT_FOUND.fullmatch(entry) for entry in found[0].split(",")]
+    return all(entries) and {int(entry[1]) for entry in entries if entry} <= sent
+
+
+def _invalidate_result(log: str, message_id: str, absent_ok: set[int] | None = None) -> str | None:
+    """
+    Return the Worker's kv.invalidate result line, None while absent; raise unless COMPLETED and unprotected.
+
+    With absent_ok (pairs >= 1 only), FAILED is also clean when every failure is 'not_found' for a hash in absent_ok:
+    pair 0's invalidate already removed the Worker's records of those blocks.
+    """
     lines = [line for line in _ANSI.sub("", log).splitlines() if "KV hint result; " in line]
     rows = [(line, _fields(line, "KV hint result; ")) for line in lines]
     matches = [(line, r) for line, r in rows if r.get("message_id") == message_id]
     if not matches:
         return None
     line, row = _only(matches, "kv.invalidate result")
-    if (
-        row.get("action_type") != "kv.invalidate"
-        or row.get("status") != "COMPLETED"
-        or row.get("failures") != "None"
-        or "protected" in line.lower()
-    ):
+    completed = row.get("status") == "COMPLETED" and row.get("failures") == "None"
+    absent = absent_ok is not None and row.get("status") == "FAILED" and _only_not_found(line, absent_ok)
+    if row.get("action_type") != "kv.invalidate" or not (completed or absent) or "protected" in line.lower():
         raise RuntimeError("kv.invalidate did not complete cleanly on the Worker.")
     return line
 
@@ -979,7 +995,7 @@ def _clear_and_invalidate(
     try:
         while True:
             log = _log(poll, worker, component, "main")
-            result = _invalidate_result(log, message_id)
+            result = _invalidate_result(log, message_id, set(hashes) if suffix else None)
             if result is not None:
                 break
             time.sleep(poll.timeout(1))
@@ -1529,23 +1545,25 @@ def _claims(
     return [survived, guard, reused, latency]
 
 
-def _pair_valid(ctx: DriverContext, worker_id: int, pair: int, hashes: list[int], size: int) -> None:
+def _pair_valid(ctx: DriverContext, worker_id: int, pair: int, blocks: int, size: int) -> None:
     """
-    Raise ValueError unless pair >= 1 was a Guard-served warm read and a cold control, from its own scrapes.
+    Raise ValueError unless the pair was a Guard-served warm read and a cold control, from its own scrapes.
 
-    Pair 0 is scored by the Guard served and consumer reused claims instead. Here the warm read must load every seeded
-    block externally with no local or primary-tier hit, the KVCR tier must serve every block with no local_deliver and
-    one remote_deliver must succeed on the verified Worker; the cold control must hit nothing.
+    Applied to every pair, pair 0 included (its stages have no suffix); blocks is the run's seed_blocks. Later pairs
+    accept a not_found invalidate, so each pair proves its own cold start here: the warm read must load all blocks
+    externally with no local or primary-tier hit, the KVCR tier must serve every block with no local_deliver and one
+    remote_deliver must succeed on the verified Worker; the cold control must hit nothing, locally or externally.
     """
-    who, warm, cold = _identity(worker_id), f"warm-p{pair}", f"cold-p{pair}"
+    stage = f"-p{pair}" if pair else ""
+    who, warm, cold = _identity(worker_id), f"warm{stage}", f"cold{stage}"
     hits = _deltas(ctx, warm, who)
     _require(
-        hits["prefix_cache_hits"] == 0 and hits["external_prefix_cache_hits"] == len(hashes) * size,
+        hits["prefix_cache_hits"] == 0 and hits["external_prefix_cache_hits"] == blocks * size,
         f"pair {pair} warm read was not every seeded block loaded externally with zero local hits: {hits}",
     )
     _require(
         _tier_delta(ctx, warm, "kv_offload_tiering_chunk_hits_total", tier="0:primary", **who) == 0
-        and _tier_delta(ctx, warm, "kv_offload_tiering_chunk_hits_total", tier="1:kvcr", **who) == len(hashes),
+        and _tier_delta(ctx, warm, "kv_offload_tiering_chunk_hits_total", tier="1:kvcr", **who) == blocks,
         f"pair {pair} warm read was not served by the KVCR tier alone",
     )
     _local_deliver(ctx, warm)
@@ -1639,9 +1657,10 @@ def _later_pairs(
     """
     Run pairs 1..pairs-1, appending each completed probe to probes; return the valid pairs and why the loop stopped.
 
-    Each later pair repeats pair 0's clear and invalidate before its warm read: the previous warm read left the seeded
-    blocks in the Worker's own caches, so without it a later warm read would be a local hit, not the Guard's. Each pair
-    is validated from its own scrapes; a failure stops the loop but keeps pair 0's proofs.
+    Each later pair repeats pair 0's clear and invalidate before its warm read. The clear empties the GPU prefix cache
+    the previous warm read filled; the Guard-served read does not re-create the Worker's records of the seeded blocks,
+    which pair 0's invalidate removed, so a later invalidate answers FAILED with every hash not_found, accepted for
+    pairs >= 1 only. Each pair is validated from its own scrapes; a failure stops the loop but keeps pair 0's proofs.
     """
     valid: set[int] = set()
     for pair in range(1, args.pairs):
@@ -1655,7 +1674,7 @@ def _later_pairs(
                 probes.append(
                     {"pair": pair, "kind": kind, "stage": stage, **_probe(ctx, args, frontend, worker, stage, prompt)}
                 )
-            _pair_valid(ctx, producer.worker_id, pair, hashes, args.block_size)
+            _pair_valid(ctx, producer.worker_id, pair, args.seed_blocks, args.block_size)
             valid.add(pair)
         except Exception as error:  # e.g. the run's time_limit: score what completed
             return valid, f"pair {pair}: {type(error).__name__}: {error}"
@@ -1663,6 +1682,32 @@ def _later_pairs(
 
 
 _CLAIMS = ("cache survived", "Guard served", "consumer reused", "latency improved")
+
+
+def _pair_0_invalid(ctx: DriverContext, args: DriverArgs, worker_id: int, claims: list[dict]) -> str | None:
+    """Return why pair 0 is invalid, None when its Guard served and consumer reused are PROVEN and _pair_valid holds."""
+    if claims[1]["status"] != "PROVEN" or claims[2]["status"] != "PROVEN":
+        return f"Guard served {claims[1]['status']}, consumer reused {claims[2]['status']}"
+    try:
+        _pair_valid(ctx, worker_id, 0, args.seed_blocks, args.block_size)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        return str(error)
+    return None
+
+
+def _fail_unless_every_pair_valid(
+    args: DriverArgs, probes: list[dict], stopped: str | None, n_failed: int, invalid_0: str | None
+) -> None:
+    """Raise RuntimeError if a pair stopped, fewer pairs completed than requested, or a probe failed or was invalid."""
+    completed = len({p["pair"] for p in probes if p["kind"] == "cold"})
+    if stopped is None and completed == args.pairs and n_failed == 0:
+        return
+    problems = [f"{completed} of {args.pairs} pairs completed", f"{n_failed} probes failed or invalid"]
+    if stopped is not None:
+        problems.append(f"stopped at {stopped}")
+    if invalid_0 is not None:
+        problems.append(f"pair 0 invalid: {invalid_0}")
+    raise RuntimeError("dram-guard run failed: " + "; ".join(problems))
 
 
 def run(ctx: DriverContext, args: DriverArgs) -> None:
@@ -1759,8 +1804,8 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
     ]
     valid, stopped = _later_pairs(ctx, args, frontend, worker, producer, hashes, carrier, measured, probes)
     claims = _claims(ctx, args, producer.worker_id, _guard_endpoint(frontend), hashes, count, elapsed)
-    # Pair 0 is valid when its Guard served and consumer reused claims are both PROVEN.
-    if claims[1]["status"] == claims[2]["status"] == "PROVEN":
+    invalid_0 = _pair_0_invalid(ctx, args, producer.worker_id, claims)
+    if invalid_0 is None:
         valid.add(0)
     for probe in probes:
         probe["valid"] = probe["pair"] in valid
@@ -1787,3 +1832,5 @@ def _run(ctx: DriverContext, args: DriverArgs) -> None:
             **summary,
         },
     )
+    # After both saves, so the artifacts stand; the raise withholds the runner's success marker (any pairs value).
+    _fail_unless_every_pair_valid(args, probes, stopped, summary["n_failed"], invalid_0)

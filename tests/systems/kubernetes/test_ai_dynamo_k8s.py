@@ -45,6 +45,7 @@ from cloudai.systems.kubernetes.kubernetes_system import (
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
 from cloudai.workloads.ai_dynamo_k8s.ai_dynamo_k8s import AIDynamoK8sAIPerf
+from cloudai.workloads.ai_dynamo_k8s.drivers import dram_guard
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
 
 TEMPLATE = Path("tests/workloads/ai_dynamo_k8s/dgd_with_aiperf.yaml")
@@ -1132,6 +1133,71 @@ def test_inline_driver_runner(
         assert failure in error_path.read_text()
     else:
         assert not error_path.exists()
+
+
+def test_dram_guard_stopped_pair_withholds_the_success_marker(
+    k8s_system: KubernetesSystem, tmp_path: Path, driver_scenario: TestScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real dram_guard run() with pair 1 of 2 stopped: no success marker, a FAILED verdict, artifacts kept."""
+    frontend, worker = {"uid": "frontend", "ip": "192.0.2.1"}, {"uid": "worker", "ip": "192.0.2.2"}
+    producer = dram_guard._Producer("tcp://192.0.2.2:23280", "inc", "owner", 1, 2, "dynamo", "tcp://x", "t", "d")
+    proven = ("Guard served", "consumer reused")
+    claims = [{"claim": n, "status": "PROVEN" if n in proven else "MISSING"} for n in dram_guard._CLAIMS]
+    # Pod, exec and scoring internals are mocked; _run's pair loop, saves and final verdict are real.
+    for name, value in {
+        "_wait_containers": Mock(return_value=frontend),
+        "wait_for_pod": Mock(side_effect=[worker, frontend]),
+        "_stamp": lambda pod, _: pod,
+        "_producer": Mock(return_value=producer),
+        "_same": Mock(),
+        "_exec": Mock(),
+        "_log_to": Mock(),
+        "_hashes": Mock(return_value=[3]),
+        "_seed": Mock(),
+        "_guard_producer": Mock(),
+        # As in r5: pair 1's invalidate fails before its probes, so 1 of 2 pairs completed.
+        "_clear_and_invalidate": Mock(side_effect=[None, RuntimeError("kv.invalidate did not complete cleanly")]),
+        "_claims": Mock(return_value=claims),
+        "_probe": Mock(return_value={"ttft_ms": 1.0, "elapsed_ms": 2.0}),
+        "_pair_valid": Mock(),
+    }.items():
+        monkeypatch.setattr(dram_guard, name, value)
+    driver = Mock(DriverArgs=ExampleDriverArgs)
+    driver.run.side_effect = lambda ctx, _: dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0, pairs=2))
+    runner = KubernetesRunner(
+        mode="run", system=k8s_system, test_scenario=driver_scenario, output_path=tmp_path / "run"
+    )
+    tr = driver_scenario.test_runs[0]
+    api = k8s_system.custom_objects_api
+
+    def fake_create(spec: dict, on_created: Callable[[dict], None], deadline: float) -> dict:
+        created = created_response()
+        created["metadata"]["labels"] = spec["metadata"]["labels"]
+        on_created(created)
+        get_dgd.side_effect = [created, created, client.ApiException(status=404)]
+        return created
+
+    with (
+        patch.object(KubernetesSystem, "create_owned_dgd", side_effect=fake_create),
+        patch.object(api, "get_namespaced_custom_object") as get_dgd,
+        patch.object(api, "delete_namespaced_custom_object") as delete_dgd,
+        patch.object(k8s_system.core_v1, "list_namespaced_pod", return_value=client.V1PodList(items=[])),
+        patch("cloudai.workloads.ai_dynamo_k8s.drivers.get_driver", return_value=driver),
+    ):
+        runner.submit_test(tr)
+        with pytest.raises(RuntimeError, match="1 of 2 pairs completed; 2 probes failed or invalid; stopped at pair 1"):
+            runner.monitor_jobs()
+
+    delete_dgd.assert_called_once()
+    assert not (tr.output_path / "success-marker.txt").exists()
+    assert not tr.test.was_run_successful(tr).is_successful
+    out = tr.output_path / "driver"
+    assert "stopped at pair 1: RuntimeError: kv.invalidate" in (out / "driver-error.txt").read_text()
+    result = json.loads((out / "dram-guard-result.json").read_text())
+    assert (result["pairs_requested"], result["n_failed"]) == (2, 2)
+    # The run's own claims survive; run()'s all-MISSING fallback did not overwrite them.
+    assert [c["status"] for c in json.loads((out / "four-claims.json").read_text())][1:3] == ["PROVEN", "PROVEN"]
+    assert json.loads((runner.scenario_root / "experiment.json").read_text())["tests"][0]["status"] == "failed"
 
 
 def test_driver_reports_failed_observation_after_create(

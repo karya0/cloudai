@@ -165,8 +165,11 @@ def _patch_run(monkeypatch, seed=None):
     monkeypatch.setattr(dram_guard, "_seed", seed or Mock())
     monkeypatch.setattr(dram_guard, "_guard_producer", Mock())
     monkeypatch.setattr(dram_guard, "_clear_and_invalidate", Mock())
-    claims = [{"claim": name, "status": "MISSING"} for name in dram_guard._CLAIMS]
+    # Pair 0 valid: Guard served and consumer reused PROVEN, and every pair passes _pair_valid unless a test says not.
+    proven = ("Guard served", "consumer reused")
+    claims = [{"claim": n, "status": "PROVEN" if n in proven else "MISSING"} for n in dram_guard._CLAIMS]
     monkeypatch.setattr(dram_guard, "_claims", Mock(side_effect=lambda *_: [dict(c) for c in claims]))
+    monkeypatch.setattr(dram_guard, "_pair_valid", Mock())
     probe = Mock(return_value={"ttft_ms": 1.0, "elapsed_ms": 2.0})
     monkeypatch.setattr(dram_guard, "_probe", probe)
     return worker, probe, wait
@@ -465,6 +468,10 @@ def test_reads_retry_and_keep_each_failed_attempt(monkeypatch, tmp_path):
     assert (tmp_path / "cut.json.attempt2").exists() and (tmp_path / "cut.json.attempt2.stderr").exists()
 
 
+# The r5 pair-1 shape (W:344 in reasoner-20261222T103120Z), cut to two hashes.
+_NOT_FOUND_7_9 = "status=FAILED reason=None failures={7: 'not_found', 9: 'not_found'} request_id=r message_id=m"
+
+
 @pytest.mark.parametrize(
     ("line", "result"),
     [
@@ -473,15 +480,23 @@ def test_reads_retry_and_keep_each_failed_attempt(monkeypatch, tmp_path):
         ("status=FAILED reason=None failures=None message_id=m", "error"),
         ("status=COMPLETED reason=None failures=['protected'] message_id=m", "error"),
         ("status=COMPLETED reason=protected failures=None message_id=m", "error"),
+        # Pairs >= 1 (sent = {7, 9}): pair 0's invalidate already removed the records, so not_found is clean.
+        (_NOT_FOUND_7_9, "later"),
+        (_NOT_FOUND_7_9, "error"),  # pair 0 stays strict
+        (_NOT_FOUND_7_9.replace("9: ", "8: "), "error-later"),  # a key outside the sent set
+        (_NOT_FOUND_7_9.replace("9: 'not_found'", "9: 'protected'"), "error-later"),
+        (_NOT_FOUND_7_9.replace("reason=None", "reason=protected"), "error-later"),
+        ("status=FAILED reason=None failures=None message_id=m", "error-later"),
     ],
 )
 def test_invalidate_result_requires_completed_and_unprotected(line, result):
     log = f"x DEBUG kvcr.hints.dispatcher KV hint result; action_id=a1 action_type=kv.invalidate {line}\n"
-    if result == "error":
+    absent_ok = {7, 9} if result in ("later", "error-later") else None
+    if str(result).startswith("error"):
         with pytest.raises(RuntimeError, match=r"kv\.invalidate"):
-            dram_guard._invalidate_result(log, "m")
+            dram_guard._invalidate_result(log, "m", absent_ok)
     else:
-        assert (dram_guard._invalidate_result(log, "m") is None) == (result is None)
+        assert (dram_guard._invalidate_result(log, "m", absent_ok) is None) == (result is None)
 
 
 # Real rows, copied verbatim: the r35 consumer read (dram-guard component-seed r35 v2, Guard-served and reused under
@@ -582,7 +597,11 @@ def _replay(monkeypatch, tmp_path, edits=None):
 
     monkeypatch.setattr(dram_guard, "_exec", exec_)
     ctx = _replay_ctx(tmp_path)
-    dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+    try:
+        dram_guard.run(ctx, dram_guard.DriverArgs(warmup_requests=0))
+    except RuntimeError as error:
+        # A MISSING Guard served or consumer reused claim leaves pair 0 invalid, which fails the run after scoring.
+        assert "pair 0 invalid: Guard served" in str(error)
     _assert_nothing_deleted(ctx)
     claims = json.loads((tmp_path / "four-claims.json").read_text())
     return calls, {c["claim"]: c for c in claims}
@@ -615,6 +634,9 @@ def test_mocked_replay_scores_four_claims(monkeypatch, tmp_path):
     assert 'result="success",scope="remote_deliver"' in reused["remote_deliver_series"]
     assert reused["http_usage"]["prompt_tokens_details"]["cached_tokens"] == 256
     assert claims["Guard served"]["warm_route_overlap_blocks"] == "0"
+    # The real _pair_valid accepts pair 0 from the same scrapes, so the run did not raise.
+    result = json.loads((tmp_path / "dram-guard-result.json").read_text())
+    assert ([r["valid"] for r in result["requests"]], result["n_failed"]) == ([True, True], 0)
     for claim in claims.values():
         assert all((tmp_path / path).is_file() for path in claim["evidence"])
     producer = json.loads((tmp_path / "guard-kv-producer.json").read_text())
@@ -1280,8 +1302,8 @@ def test_defaults_keep_the_four_block_prompt_and_one_pair(monkeypatch, tmp_path)
     result = json.loads((tmp_path / "dram-guard-result.json").read_text())
     assert result["http_elapsed_ms"] == {"warm": 2.0, "cold": 2.0}
     assert [(r["pair"], r["kind"]) for r in result["requests"]] == [(0, "warm"), (0, "cold")]
-    # The mocked claims leave Guard served MISSING, so pair 0 is not valid and the latency claim keeps its r4 form.
-    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (0, 0, 2)
+    # Pair 0 is valid; with one pair the latency claim keeps its r4 form.
+    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (1, 1, 0)
     latency = json.loads((tmp_path / "four-claims.json").read_text())[3]
     assert latency == {"claim": "latency improved", "status": "MISSING"}
 
@@ -1302,10 +1324,14 @@ def test_driver_args_forbid_unknown_fields_and_bound_the_prompt():
 
 def test_pairs_reclear_before_each_warm_read_and_stop_on_an_invalid_pair(monkeypatch, tmp_path):
     _patch_run(monkeypatch)
-    valid = Mock(side_effect=[None, ValueError("pair 2 warm read was not served by the KVCR tier alone")])
+    # Pairs 1 and 2 from the loop, then pair 0 after the claims are scored.
+    valid = Mock(side_effect=[None, ValueError("pair 2 warm read was not served by the KVCR tier alone"), None])
     monkeypatch.setattr(dram_guard, "_pair_valid", valid)
-    dram_guard.run(_ctx(tmp_path), dram_guard.DriverArgs(warmup_requests=0, pairs=4))
+    # The stopped pair fails the run, after both artifacts are written.
+    with pytest.raises(RuntimeError, match=r"3 of 4 pairs completed; 4 probes failed or invalid; stopped at pair 2: "):
+        dram_guard.run(_ctx(tmp_path), dram_guard.DriverArgs(warmup_requests=0, pairs=4))
 
+    assert [c.args[2:] for c in valid.call_args_list] == [(1, 4, 64), (2, 4, 64), (0, 4, 64)]
     clears = cast(Mock, dram_guard._clear_and_invalidate).call_args_list
     assert [c.args[7:] for c in clears] == [(), ("-p1",), ("-p2",)]
     probes = cast(Mock, dram_guard._probe).call_args_list
@@ -1313,11 +1339,11 @@ def test_pairs_reclear_before_each_warm_read_and_stop_on_an_invalid_pair(monkeyp
     colds = [c.args[5] for c in probes if c.args[4].startswith("cold")]
     assert [p[0] for p in colds] == [3000, 3001, 3002] and {len(p) for p in colds} == {257}
     result = json.loads((tmp_path / "dram-guard-result.json").read_text())
-    assert [r["valid"] for r in result["requests"]] == [False, False, True, True, False, False]
-    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (1, 1, 6)
+    assert [r["valid"] for r in result["requests"]] == [True, True, True, True, False, False]
+    assert (result["n_warm"], result["n_cold"], result["n_failed"]) == (2, 2, 4)
     assert result["pairs_stopped"].startswith("pair 2: ValueError")
     latency = json.loads((tmp_path / "four-claims.json").read_text())[3]
-    assert latency["status"] == "MISSING" and latency["detail"]["paired_ttft_diff_ms"]["n"] == 1
+    assert latency["status"] == "MISSING" and latency["detail"]["paired_ttft_diff_ms"]["n"] == 2
 
 
 def test_latency_stats_on_a_fixed_list():
@@ -1397,14 +1423,16 @@ def test_stream_script_reassembles_the_non_streaming_body(tmp_path):
     assert body["choices"] == [{"text": "D", "index": 0, "finish_reason": "length"}]
 
 
-def _pair_scrapes(tmp_path, pair, edit=None):
-    """A later pair's scrapes: r35's warm read (with the r3 tier counters) and r2's cold control."""
+def _pair_scrapes(tmp_path, pair, edit=None, cold_edit=None):
+    """A pair's scrapes (pair 0's stages have no suffix): r35's warm read (with the r3 tier counters) and r2's cold."""
+    stage = f"-p{pair}" if pair else ""
     warm_after = _fixture(_R35 / "metrics-after.prom") + _tier("4.0", "2.9360128e+07")
+    cold_after = _fixture(_R2_COLD / "metrics-after.prom")
     files = {
-        f"warm-p{pair}-before.prom": _fixture(_R35 / "metrics-before.prom") + _tier(0, 0),
-        f"warm-p{pair}-after.prom": edit(warm_after) if edit else warm_after,
-        f"cold-p{pair}-before.prom": _fixture(_R2_COLD / "metrics-before.prom"),
-        f"cold-p{pair}-after.prom": _fixture(_R2_COLD / "metrics-after.prom"),
+        f"warm{stage}-before.prom": _fixture(_R35 / "metrics-before.prom") + _tier(0, 0),
+        f"warm{stage}-after.prom": edit(warm_after) if edit else warm_after,
+        f"cold{stage}-before.prom": _fixture(_R2_COLD / "metrics-before.prom"),
+        f"cold{stage}-after.prom": cold_edit(cold_after) if cold_edit else cold_after,
     }
     for name, text in files.items():
         (tmp_path / name).write_text(text)
@@ -1412,7 +1440,7 @@ def _pair_scrapes(tmp_path, pair, edit=None):
 
 def test_pair_valid_scores_a_later_pair_from_its_own_scrapes(tmp_path):
     _pair_scrapes(tmp_path, 1)
-    dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 1, _R24_HASHES, 64)
+    dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 1, 4, 64)
 
 
 @pytest.mark.parametrize(
@@ -1427,4 +1455,33 @@ def test_pair_valid_scores_a_later_pair_from_its_own_scrapes(tmp_path):
 def test_pair_valid_rejects_a_warm_read_the_guard_did_not_serve(tmp_path, edit, reason):
     _pair_scrapes(tmp_path, 2, edit)
     with pytest.raises(ValueError, match=reason):
-        dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 2, _R24_HASHES, 64)
+        dram_guard._pair_valid(_ctx(tmp_path), _R35_WORKER, 2, 4, 64)
+
+
+@pytest.mark.parametrize(
+    ("args", "cold_edit", "reason"),
+    [
+        ({}, None, None),
+        ({}, _metric("vllm:prefix_cache_hits_total{", 9536.0), "pair 1 cold control was not cold"),
+        # The expected count is the run's seed_blocks: 5 blocks expected, the warm read loaded 4.
+        ({"seed_blocks": 5}, None, "pair 1 warm read was not every seeded block loaded externally"),
+    ],
+)
+def test_an_invalid_pair_counts_as_failed_and_fails_the_run(monkeypatch, tmp_path, args, cold_edit, reason):
+    real_pair_valid = dram_guard._pair_valid
+    _patch_run(monkeypatch)
+    monkeypatch.setattr(dram_guard, "_producer", Mock(return_value=_producer_for(worker_id=_R35_WORKER)))
+    monkeypatch.setattr(dram_guard, "_pair_valid", real_pair_valid)
+    _pair_scrapes(tmp_path, 0)
+    _pair_scrapes(tmp_path, 1, cold_edit=cold_edit)
+    driver_args = dram_guard.DriverArgs(warmup_requests=0, pairs=2, **args)
+
+    if reason is None:
+        dram_guard.run(_ctx(tmp_path), driver_args)
+    else:
+        with pytest.raises(RuntimeError, match=f"stopped at pair 1: ValueError: {reason}"):
+            dram_guard.run(_ctx(tmp_path), driver_args)
+    result = json.loads((tmp_path / "dram-guard-result.json").read_text())
+    # seed_blocks=5 also invalidates pair 0, from its own scrapes.
+    assert result["n_failed"] == (0 if reason is None else 2 if not args else 4)
+    assert (tmp_path / "four-claims.json").exists()
