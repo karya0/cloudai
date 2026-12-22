@@ -517,6 +517,13 @@ def test_generated_aiperf_script_rejects_list_args(strategy: AIDynamoSlurmComman
         strategy._gen_script_args(td)
 
 
+def test_dgd_template_is_rejected(strategy: AIDynamoSlurmCommandGenStrategy) -> None:
+    cast(AIDynamoTestDefinition, strategy.test_run.test).cmd_args.dgd_template = Path("graph.yaml")
+
+    with pytest.raises(ValueError, match="only supported on Kubernetes"):
+        strategy._gen_srun_command()
+
+
 def test_aiperf_extra_args_must_be_string() -> None:
     with pytest.raises(ValueError):
         AIPerf.model_validate({"extra-args": ["--server-metrics-formats", "json"]})
