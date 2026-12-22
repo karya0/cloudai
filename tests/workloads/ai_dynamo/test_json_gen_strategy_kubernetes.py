@@ -15,10 +15,12 @@
 # limitations under the License.
 
 import copy
+from pathlib import Path
 from typing import Any, ClassVar, cast
 from unittest.mock import patch
 
 import pytest
+import toml
 import yaml
 from pydantic import BaseModel, ValidationError
 
@@ -459,3 +461,15 @@ class TestDgdTemplate:
     def test_invalid_dgd_name(self, fields: dict[str, str]) -> None:
         with pytest.raises(ValidationError, match="dgd_name"):
             AIDynamoCmdArgs.model_validate({"docker_image_url": "worker:2", "dynamo": {}, **fields})
+
+    def test_example(self, k8s_system: KubernetesSystem, base_tr: TestRun) -> None:
+        base_tr.output_path.mkdir(parents=True)
+        example = toml.loads(Path("conf/experimental/ai_dynamo/test/vllm_dgd.toml").read_text())
+        base_tr.test = AIDynamoTestDefinition.model_validate(example)
+
+        deployment = AIDynamoKubernetesJsonGenStrategy(k8s_system, base_tr).gen_json()
+
+        # The TOML and the template name the same image and model, so rendering changes nothing.
+        template = base_tr.test.cmd_args.dgd_template
+        assert template is not None
+        assert deployment == yaml.safe_load(template.read_text())
