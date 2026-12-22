@@ -415,6 +415,7 @@ def _ensure_kube_config_exists(system_toml_path: Path, content: str):
 
     kube_config_path_str = config_dict.get("kube_config_path")
     kube_config_path = Path(kube_config_path_str) if kube_config_path_str else Path.home() / ".kube" / "config"
+    kube_context = config_dict.get("kube_context") or "dummy-context"
 
     created_file = False
     created_dir = False
@@ -431,8 +432,8 @@ def _ensure_kube_config_exists(system_toml_path: Path, content: str):
             "preferences": {},
             "clusters": [{"name": "dummy-cluster", "cluster": {"server": "https://dummy-server"}}],
             "users": [{"name": "dummy-user", "user": {"token": "dummy-token"}}],
-            "contexts": [{"name": "dummy-context", "context": {"cluster": "dummy-cluster", "user": "dummy-user"}}],
-            "current-context": "dummy-context",
+            "contexts": [{"name": kube_context, "context": {"cluster": "dummy-cluster", "user": "dummy-user"}}],
+            "current-context": kube_context,
         }
         kube_config_path.write_text(yaml.dump(dummy_config))
         created_file = True

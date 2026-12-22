@@ -35,14 +35,20 @@ from .kubernetes_job import KubernetesJob
 def api_clients(
     kube_config_path: Path, kube_context: str | None
 ) -> tuple[k8s.client.CoreV1Api, k8s.client.BatchV1Api, k8s.client.CustomObjectsApi]:
-    """Return Kubernetes API clients pinned to one kubeconfig file and, when given, one context."""
+    """
+    Return Kubernetes API clients for a kubeconfig file.
+
+    Without a context the kubeconfig is loaded into the process-wide default configuration, as before. With a
+    context the clients get their own configuration for that context, leaving the default untouched.
+    """
+    if not kube_context:
+        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path))
+        return lazy.k8s.client.CoreV1Api(), lazy.k8s.client.BatchV1Api(), lazy.k8s.client.CustomObjectsApi()
+
     configuration = lazy.k8s.client.Configuration()
-    if kube_context:
-        lazy.k8s.config.load_kube_config(
-            config_file=str(kube_config_path), context=kube_context, client_configuration=configuration
-        )
-    else:
-        lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
+    lazy.k8s.config.load_kube_config(
+        config_file=str(kube_config_path), context=kube_context, client_configuration=configuration
+    )
     api = lazy.k8s.client.ApiClient(configuration)
     return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
 

@@ -21,6 +21,8 @@ import logging
 from cloudai.core import BaseInstaller, InstallStatusResult
 from cloudai.util.lazy_imports import lazy
 
+from .kubernetes_system import KubernetesSystem, api_clients
+
 
 class KubernetesInstaller(BaseInstaller):
     """Installer for Kubernetes systems."""
@@ -43,7 +45,10 @@ class KubernetesInstaller(BaseInstaller):
 
         # Load Kubernetes configuration
         try:
-            lazy.k8s.config.load_kube_config()
+            if isinstance(self.system, KubernetesSystem) and self.system.kube_context:
+                api_clients(self.system.kube_config_path, self.system.kube_context)
+            else:
+                lazy.k8s.config.load_kube_config()
         except Exception as e:
             message = (
                 f"Installation failed during prerequisite checking stage because Kubernetes configuration could not "

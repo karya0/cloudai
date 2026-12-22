@@ -310,3 +310,16 @@ def test_check_supported(installer: KubernetesInstaller | SlurmInstaller, monkey
 
         res = installer.mark_as_installed_one(item)
         assert res.success, f"Failed to mark as installed {item} for {installer.__class__.__name__=} {res.message=}"
+
+
+@pytest.mark.parametrize("kube_context, success", [("test-context", True), ("missing-context", False)])
+def test_kubernetes_prerequisites_use_pinned_context(
+    k8s_system: KubernetesSystem, kube_context: str, success: bool
+) -> None:
+    k8s_system.kube_context = kube_context
+
+    result = KubernetesInstaller(k8s_system)._check_prerequisites()
+
+    assert result.success is success
+    if not success:
+        assert "missing-context" in result.message

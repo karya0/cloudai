@@ -308,6 +308,13 @@ class TestKubeContext:
             assert api.api_client.configuration.host == host
         assert copy.deepcopy(system).core_v1.api_client.configuration.host == host
 
+    def test_only_unpinned_loads_default_configuration(self, tmp_path: Path, kube_config: Path) -> None:
+        self.make_system(tmp_path, kube_config, None)
+        assert client.Configuration.get_default_copy().host == "https://a.example:6443"
+
+        self.make_system(tmp_path, kube_config, "ctx-b")
+        assert client.Configuration.get_default_copy().host == "https://a.example:6443"
+
     def test_kubectl_cmd(self, tmp_path: Path, kube_config: Path) -> None:
         assert self.make_system(tmp_path, kube_config, None).kubectl_cmd("get", "pods") == ["kubectl", "get", "pods"]
         assert self.make_system(tmp_path, kube_config, "ctx-b").kubectl_cmd("get", "pods") == [
