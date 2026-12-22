@@ -33,6 +33,9 @@ from cloudai.util.lazy_imports import lazy
 
 from .kubernetes_job import KubernetesJob
 
+# API version of the DynamoGraphDeployments that are tracked by UID.
+TRACKED_DGD_VERSION = "v1beta1"
+
 
 def api_clients(
     kube_config_path: Path, kube_context: str | None
@@ -300,8 +303,14 @@ class KubernetesSystem(System):
                 )
                 raise
 
+    @staticmethod
+    def _pod_selector(job: KubernetesJob) -> str | None:
+        """Return the label selector for the pods of a graph tracked by UID, else None."""
+        return f"nvidia.com/dynamo-graph-deployment-name={job.name}" if job.uid else None
+
     def are_vllm_pods_ready(self, job: KubernetesJob) -> bool:
-        cmd = self.kubectl_cmd("get", "pods", "-n", self.default_namespace)
+        selector = self._pod_selector(job)
+        cmd = self.kubectl_cmd("get", "pods", "-n", self.default_namespace, *(["-l", selector] if selector else []))
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
@@ -320,7 +329,7 @@ class KubernetesSystem(System):
                 continue
 
             pod_name = columns[0]
-            if job.name not in pod_name:
+            if selector is None and job.name not in pod_name:
                 continue
 
             vllm_pods_found = True
@@ -349,8 +358,10 @@ class KubernetesSystem(System):
 
         return all_ready
 
-    def _get_dynamo_pod_by_role(self, role: str) -> str:
-        for pod in self.core_v1.list_namespaced_pod(namespace=self.default_namespace).items:
+    def _get_dynamo_pod_by_role(self, role: str, job: KubernetesJob) -> str:
+        selector = self._pod_selector(job)
+        scope = {"label_selector": selector} if selector else {}
+        for pod in self.core_v1.list_namespaced_pod(namespace=self.default_namespace, **scope).items:
             labels = pod.metadata.labels
             logging.debug(f"Found pod: {pod.metadata.name} with labels: {labels}")
             if labels and str(labels.get("nvidia.com/dynamo-component", "")).lower() == role.lower():  # v0.6.x
@@ -367,7 +378,7 @@ class KubernetesSystem(System):
         tdef = cast(AIDynamoTestDefinition, job.test_run.test)
 
         genai_perf_results_path = "/tmp/cloudai/genai-perf"
-        frontend_pod = self._get_dynamo_pod_by_role(role="frontend")
+        frontend_pod = self._get_dynamo_pod_by_role(role="frontend", job=job)
 
         wrapper_script_path = tdef.cmd_args.genai_perf.script.installed_path
 
@@ -481,25 +492,62 @@ class KubernetesSystem(System):
 
         return True
 
+    def _tracked_dgd_conditions(self, job: KubernetesJob) -> list | None:
+        """Return the status conditions of the graph tracked by UID, or None once it is gone or being deleted."""
+        try:
+            deployment = cast(
+                dict,
+                self.custom_objects_api.get_namespaced_custom_object(
+                    group="nvidia.com",
+                    version=TRACKED_DGD_VERSION,
+                    namespace=self.default_namespace,
+                    plural="dynamographdeployments",
+                    name=job.name,
+                ),
+            )
+        except lazy.k8s.client.ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+        if deployment["metadata"]["uid"] != job.uid or deployment["metadata"].get("deletionTimestamp"):
+            return None
+        return deployment.get("status", {}).get("conditions", [])
+
     def _is_dynamo_graph_deployment_running(self, job: KubernetesJob) -> bool:
         if self._genai_perf_completed:
             return False
+
+        if job.uid:
+            conditions = self._tracked_dgd_conditions(job)
+            if conditions is None:
+                return False
+            # Pods alone are not enough: the frontend can be ready before the operator creates the workers.
+            if not any(c["type"] == "Ready" and c["status"] == "True" for c in conditions):
+                return self._check_deployment_conditions(conditions)
 
         if self.are_vllm_pods_ready(job):
             self._run_genai_perf(job)
             self._genai_perf_completed = True
 
-            for pod_role in {"decode", "prefill", "frontend"}:
+            # A tracked graph may have sidecars, and then the log API needs a container name.
+            container = {"container": "main"} if job.uid else {}
+            # Generated decode and prefill pods are also of type "worker", so only a tracked graph asks for it.
+            for pod_role in {"decode", "prefill", "frontend"} | ({"worker"} if job.uid else set()):
                 try:
-                    pod_name = self._get_dynamo_pod_by_role(pod_role)
+                    pod_name = self._get_dynamo_pod_by_role(pod_role, job)
                     logging.debug(f"Fetching logs for {pod_role=} {pod_name=}")
-                    logs = self.core_v1.read_namespaced_pod_log(name=pod_name, namespace=self.default_namespace)
+                    logs = self.core_v1.read_namespaced_pod_log(
+                        name=pod_name, namespace=self.default_namespace, **container
+                    )
                     with (job.test_run.output_path / f"{pod_role}_pod.log").open("w") as f:
                         f.write(logs)
                 except Exception as e:
                     logging.debug(f"Error fetching logs for role '{pod_role}': {e}")
 
             return False
+
+        if job.uid:
+            return True
 
         deployment = cast(
             dict,
@@ -522,6 +570,9 @@ class KubernetesSystem(System):
             job (BaseJob): The job to be terminated.
         """
         k_job: KubernetesJob = cast(KubernetesJob, job)
+        if k_job.uid:
+            self.delete_tracked_dgd(k_job)
+            return
         self.store_logs_for_job(k_job.name, k_job.test_run.output_path)
         self.delete_job(k_job.name, k_job.kind)
 
@@ -590,6 +641,45 @@ class KubernetesSystem(System):
         if result.returncode != 0:
             logging.debug(f"Failed to delete DynamoGraphDeployment: {result.stderr}")
 
+        self._genai_perf_completed = False
+
+    def create_tracked_dgd(self, job_spec: Dict[Any, Any]) -> str:
+        """
+        Create a DynamoGraphDeployment and return its UID.
+
+        Nothing existing is replaced or deleted: if the name is taken, the API server's 409 error propagates.
+        """
+        deployment = cast(
+            dict,
+            self.custom_objects_api.create_namespaced_custom_object(
+                group="nvidia.com",
+                version=TRACKED_DGD_VERSION,
+                namespace=self.default_namespace,
+                plural="dynamographdeployments",
+                body=job_spec,
+            ),
+        )
+        metadata = deployment["metadata"]
+        logging.info(f"Created DynamoGraphDeployment '{metadata['name']}' with UID {metadata['uid']}")
+        return metadata["uid"]
+
+    def delete_tracked_dgd(self, job: KubernetesJob) -> None:
+        """Request deletion of the graph with the job's UID; another graph under the same name is a 409 error."""
+        logging.info(
+            f"Deleting DynamoGraphDeployment '{job.name}' with UID {job.uid} in namespace '{self.default_namespace}'"
+        )
+        try:
+            self.custom_objects_api.delete_namespaced_custom_object(
+                group="nvidia.com",
+                version=TRACKED_DGD_VERSION,
+                namespace=self.default_namespace,
+                plural="dynamographdeployments",
+                name=job.name,
+                body=lazy.k8s.client.V1DeleteOptions(preconditions=lazy.k8s.client.V1Preconditions(uid=job.uid)),
+            )
+        except lazy.k8s.client.ApiException as e:
+            if e.status != 404:
+                raise
         self._genai_perf_completed = False
 
     def create_job(self, job_spec: Dict[Any, Any], timeout: int = 60, interval: int = 1) -> str:
