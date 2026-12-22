@@ -1,0 +1,2 @@
+2026-12-21T22:55:54.915889479Z DEBUG:kvcr.runtime.core:KVCR_EVENT source_transfer_requested op=246928639341171 source_op=1 target=KVCR-8ee246a6-a63f-4f28-a032-229eb3786c00 blocks=4 bytes=unvalidated
+2026-12-21T22:55:54.931867604Z DEBUG:kvcr.runtime.core:KVCR_EVENT source_transfer_completed op=246928639341171 source_op=1 target=KVCR-8ee246a6-a63f-4f28-a032-229eb3786c00 blocks=4 bytes=29360128 result=success source_incarnation=1d6c9c5a7e4345d590bbce3ebebb5b43 unserved=-

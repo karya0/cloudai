@@ -989,8 +989,10 @@ def _route(ctx: DriverContext, stage: str, worker_id: int) -> dict[str, str]:
         f"{stage} route",
     )
     _require(
-        route.get("request.outcome") == "success" and route.get("worker_id") == str(worker_id),
-        f"{stage} route did not succeed on the run's Worker",
+        route.get("request.outcome") == "success"
+        and route.get("worker_id") == str(worker_id)
+        and route.get("request.attempt") == "0",
+        f"{stage} route did not succeed on the run's Worker at its first attempt",
     )
     return route
 
@@ -1003,20 +1005,32 @@ _JOIN_BASIS = (
 
 
 def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation: str, hashes: list[int]) -> dict:
-    """Join the warm read: router Guard selection, Worker fetch and delivery, Guard source completion (r24 score.py)."""
+    """Join the warm read: route, Worker fetch admission and delivery, Guard source completion (r35 score.py)."""
     warm, cold = _route(ctx, "warm", worker_id)["request_id"], _route(ctx, "cold", worker_id)["request_id"]
-    marker = "Guard cache owner selected for kv.fetch "
-    selected = [r for r in _records(ctx, "router-after.log", marker) if r.get("request_id") in (warm, cold)]
-    owner = _one([r for r in selected if r["request_id"] == warm], "Guard owner selection for the warm read")
-    _require(len(selected) == 1, "Guard owner selected for the cold control")
+    # Cold negative: the Worker log must first hold the cold request's own completion row (an empty or unrelated
+    # capture proves nothing); then no remote hint admission, kv.fetch result or remote_deliver row may name it.
+    cold_own = re.compile(re.escape(cold) + r"(?:-[0-9a-fA-F]{8})?")
+    cold_lines = _ANSI.sub("", (ctx.output_dir / "cold-consumer.log").read_text()).splitlines()
+    cold_id = re.compile(rf"(?<![\w-]){re.escape(cold)}(?:-[0-9a-fA-F]{{8}})?(?![\w-])")
     _require(
-        owner.get("source_control_endpoint") == endpoint
-        # v2 router hint metadata may omit the incarnation; when present it must be this Guard's.
-        and owner.get("source_incarnation", incarnation) == incarnation
-        and owner.get("target_worker") == str(worker_id)
-        and sorted(json.loads(owner.get("block_hashes", "[]"))) == sorted(hashes),
-        "Guard owner selection does not name this Guard, incarnation, Worker and the seeded hashes",
+        any("request completed" in line and cold_id.search(line) for line in cold_lines),
+        "the cold Worker log holds no completion row for the cold request",
     )
+    reached = [
+        line
+        for line in cold_lines
+        if (
+            "KVCR_EVENT " in line
+            and ("remote_hint_admitted" in line or "remote_deliver" in line)
+            and cold_own.fullmatch(_fields(line, "KVCR_EVENT ").get("request_id", ""))
+        )
+        or (
+            "KV hint result; " in line
+            and _fields(line, "KV hint result; ").get("action_type") == "kv.fetch"
+            and cold_own.fullmatch(_fields(line, "KV hint result; ").get("request_id", ""))
+        )
+    ]
+    _require(not reached, f"cold control reached a remote source: {len(reached)} hint, kv.fetch or remote_deliver rows")
     own = re.compile(re.escape(warm) + r"(?:-[0-9a-fA-F]{8})?")
     hint = _one(
         [
@@ -1029,7 +1043,9 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
     rid = hint["request_id"]
     _require(
         hint.get("source") == endpoint
-        and hint.get("source_incarnation") == incarnation
+        # The hint row may omit the incarnation (r35); when present it must be this Guard's. The keys row and the Guard
+        # completion below check it strictly.
+        and hint.get("source_incarnation", incarnation) == incarnation
         and sorted(json.loads(hint.get("block_hashes", "[]"))) == sorted(hashes),
         "Worker hint admission does not match the Guard binding",
     )
@@ -1103,6 +1119,7 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
         "Guard and Worker disagree on the delivered blocks or bytes",
     )
     return {
+        "route_request_id": warm,
         "request_id": rid,
         "op": op,
         "bytes": int(transfer["bytes"]),
@@ -1112,28 +1129,56 @@ def _guard_served(ctx: DriverContext, worker_id: int, endpoint: str, incarnation
     }
 
 
-def _counter(ctx: DriverContext, artifact: str, name: str) -> tuple[str, int]:
-    rows = re.findall(rf"^vllm:{name}_total(\{{[^\n]*\}})\s+(\S+)$", (ctx.output_dir / artifact).read_text(), re.M)
-    _require(len(rows) == 1, f"expected one {name} series in {artifact}")
+def _counter(ctx: DriverContext, artifact: str, name: str, **match: str) -> tuple[str, int]:
+    """Return the one vllm:{name} series whose labels include every label in match, and its integer value."""
+    text = (ctx.output_dir / artifact).read_text()
+    rows = [
+        (labels, value)
+        for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
+        if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
+    ]
+    _require(len(rows) == 1, f"expected one {name} {match} series in {artifact}, found {len(rows)}")
     value = float(rows[0][1])
     _require(value >= 0 and value.is_integer(), f"invalid {name} counter in {artifact}")
     return rows[0][0], int(value)
 
 
-def _deltas(ctx: DriverContext, stage: str) -> dict[str, int]:
-    result = {}
-    for name in (
-        "prefix_cache_queries",
-        "prefix_cache_hits",
-        "external_prefix_cache_queries",
-        "external_prefix_cache_hits",
-    ):
-        (labels, before), (after_labels, after) = (
-            _counter(ctx, f"{stage}-{edge}.prom", name) for edge in ("before", "after")
+def _delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
+    (labels, before), (after_labels, after) = (
+        _counter(ctx, f"{stage}-{edge}.prom", name, **match) for edge in ("before", "after")
+    )
+    _require(labels == after_labels and after >= before, f"{name} {match} series changed during the {stage} probe")
+    return after - before
+
+
+def _identity(worker_id: int) -> dict[str, str]:
+    """Return the verified Worker's metric labels: its hex instance ID (vllm's worker_id label) and engine 0."""
+    return {"worker_id": format(worker_id, "x"), "engine": "0"}
+
+
+def _deltas(ctx: DriverContext, stage: str, who: dict[str, str]) -> dict[str, int]:
+    return {
+        name: _delta(ctx, stage, f"{name}_total", **who)
+        for name in (
+            "prefix_cache_queries",
+            "prefix_cache_hits",
+            "external_prefix_cache_queries",
+            "external_prefix_cache_hits",
         )
-        _require(labels == after_labels and after >= before, f"{name} series changed during the {stage} probe")
-        result[name] = after - before
-    return result
+    }
+
+
+def _kvcr_counts(ctx: DriverContext, stage: str, scope: str) -> tuple[dict[str, float], dict[str, float]]:
+    """Each KVCR observation-count series of one scope, keyed by its labels, in the probe's before and after scrapes."""
+    pattern = re.compile(rf'^vllm:kvcr_duration_seconds_count(\{{[^\n]*scope="{scope}"[^\n]*\}})\s+(\S+)$', re.M)
+    scrapes = []
+    for edge in ("before", "after"):
+        series: dict[str, float] = {}
+        for labels, value in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()):
+            _require(labels not in series, f"duplicate {scope} series {labels} in {stage}-{edge}.prom")
+            series[labels] = float(value)
+        scrapes.append(series)
+    return scrapes[0], scrapes[1]
 
 
 def _local_deliver(ctx: DriverContext, stage: str) -> int:
@@ -1143,15 +1188,7 @@ def _local_deliver(ctx: DriverContext, stage: str) -> int:
     A series absent from both scrapes counts as 0. Series are compared one by one, never summed first, so a rise in one
     series cannot be cancelled by a fall or disappearance in another.
     """
-    pattern = re.compile(r'^vllm:kvcr_duration_seconds_count(\{[^\n]*scope="local_deliver"[^\n]*\})\s+(\S+)$', re.M)
-    scrapes = []
-    for edge in ("before", "after"):
-        series: dict[str, float] = {}
-        for labels, value in pattern.findall((ctx.output_dir / f"{stage}-{edge}.prom").read_text()):
-            _require(labels not in series, f"duplicate local_deliver series {labels} in {stage}-{edge}.prom")
-            series[labels] = float(value)
-        scrapes.append(series)
-    before, after = scrapes
+    before, after = _kvcr_counts(ctx, stage, "local_deliver")
     for labels in sorted(before.keys() | after.keys()):
         _require(
             labels in before and labels in after,
@@ -1165,38 +1202,134 @@ def _local_deliver(ctx: DriverContext, stage: str) -> int:
     return 0
 
 
-def _consumer_reused(ctx: DriverContext, delivery: dict, hashes: list[int], size: int, prompt: int) -> dict:
-    """PROVEN only with the warm request's vLLM load line, zero local hits (counters) and the Guard's delivery."""
-    warm, cold = _deltas(ctx, "warm"), _deltas(ctx, "cold")
+def _remote_deliver(ctx: DriverContext, stage: str, who: dict[str, str]) -> str:
+    """
+    Return the one remote_deliver series that moved over the probe, by one successful observation; absent before is 0.
+
+    The series must carry the verified Worker's identity (who); one that moved on another Worker is no evidence.
+    """
+    before, after = _kvcr_counts(ctx, stage, "remote_deliver")
+    _require(before.keys() <= after.keys(), f"a remote_deliver series disappeared during the {stage} probe")
+    moved = {labels: count - before.get(labels, 0) for labels, count in after.items() if count != before.get(labels, 0)}
+    _require(
+        list(moved.values()) == [1] and re.search(r'[{,]result="success"[,}]', next(iter(moved))) is not None,
+        f"remote_deliver count did not rise by one successful observation during the {stage} probe: {moved}",
+    )
+    labels = next(iter(moved))
+    _require(
+        who.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items(),
+        f"the moved remote_deliver series is not the verified Worker's {who}: {labels}",
+    )
+    return labels
+
+
+def _tier_delta(ctx: DriverContext, stage: str, name: str, **match: str) -> int:
+    """Return the delta of one vllm:{name} series over a probe; a series absent from a scrape counts as 0."""
+    values = []
+    for edge in ("before", "after"):
+        text = (ctx.output_dir / f"{stage}-{edge}.prom").read_text()
+        rows = [
+            float(value)
+            for labels, value in re.findall(rf"^vllm:{name}(\{{[^\n]*\}})\s+(\S+)$", text, re.M)
+            if match.items() <= dict(re.findall(r'(\w+)="([^"]*)"', labels)).items()
+        ]
+        _require(len(rows) <= 1, f"expected at most one {name} {match} series in {stage}-{edge}.prom")
+        values.append(rows[0] if rows else 0.0)
+    _require(0 <= values[0] <= values[1] and values[1].is_integer(), f"invalid {name} {match} counters in {stage}")
+    return int(values[1] - values[0])
+
+
+_FINISH_REASONS = ("stop", "length", "abort", "error", "repetition")
+
+
+def _consumer_reused(
+    ctx: DriverContext, delivery: dict, hashes: list[int], size: int, prompt: int, worker_id: int
+) -> dict:
+    """
+    PROVEN from the warm read's own counters and HTTP response, joined to the Guard's delivery (r35 stock_vllm.py).
+
+    Stock vLLM logs no per-request load row, so the tokens bind to the Guard's op only by a one-request bracket: the
+    scrapes around the warm read hold exactly one finished request and one TTFT observation (reasoner 003839Z).
+    Every metric family used here must carry the verified Worker's identity, so one Worker's series cannot be combined
+    with another's. A recorded KVCR load row for the warm request, when present, must agree with the Guard's delivery;
+    a stock-vLLM Worker writes none, and its absence is not held against the claim.
+    """
+    who = _identity(worker_id)
+    external = len(hashes) * size
+    warm, cold = _deltas(ctx, "warm", who), _deltas(ctx, "cold", who)
     _require(
         warm
         == {
             "prefix_cache_queries": prompt,
             "prefix_cache_hits": 0,
             "external_prefix_cache_queries": prompt,
-            "external_prefix_cache_hits": len(hashes) * size,
+            "external_prefix_cache_hits": external,
         },
         "warm read was not one request loading every seeded block externally with zero local hits",
     )
     _require(cold["external_prefix_cache_hits"] == 0 and cold["prefix_cache_hits"] == 0, "cold control was not cold")
-    local = _local_deliver(ctx, "warm")  # raises unless every local_deliver series is unchanged (a local KVCR-tier hit)
-    # Request-scoped: the warm request's load line is matched on its request ID alone, then its op must be the Guard's.
-    load = _one(
-        [
-            r
-            for r in _records(ctx, "warm-consumer.log", "KVCR load completed ")
-            if r.get("request_id") == delivery["request_id"]
-        ],
-        "vLLM KVCR load line for the warm request",
-    )
-    _require(load.get("op") == delivery["op"], "vLLM load line is for another operation than the Guard delivery")
-    # An explicit non-success result is a failed load; a row with no result field is not treated as one.
-    _require(load.get("result", "success") == "success", f"vLLM load line reports result={load.get('result')}")
+    sources = {
+        source: _delta(ctx, "warm", "prompt_tokens_by_source_total", source=source, **who)
+        for source in ("local_compute", "local_cache_hit", "external_kv_transfer")
+    }
     _require(
-        set(load.get("block_keys", "").split(":")) == set(delivery["keys"].split(":")),
-        "vLLM load names other keys than the Guard delivered",
+        sources == {"local_compute": prompt - external, "local_cache_hit": 0, "external_kv_transfer": external},
+        f"warm prompt tokens by source are {sources}",
     )
-    return {"warm": warm, "cold": cold, "local_deliver_delta": local, "vllm_load_line": "present"}
+    local = _local_deliver(ctx, "warm")  # raises unless every local_deliver series is unchanged (a local KVCR-tier hit)
+    remote = _remote_deliver(ctx, "warm", who)
+    # The Worker's own CPU primary tier is consulted before KVCR: no primary hit may stand in for the Guard's
+    # blocks, and the KVCR tier must have served every block and the op's bytes.
+    _require(
+        _tier_delta(ctx, "warm", "kv_offload_tiering_chunk_hits_total", tier="0:primary", **who) == 0,
+        "the warm read hit the Worker's own primary tier",
+    )
+    _require(
+        _tier_delta(ctx, "warm", "kv_offload_tiering_chunk_hits_total", tier="1:kvcr", **who) == len(hashes)
+        and _tier_delta(ctx, "warm", "kv_offload_tiering_read_bytes_total", tier="1:kvcr", **who) == delivery["bytes"],
+        "the KVCR tier did not serve every seeded block and the Guard delivery's bytes during the warm read",
+    )
+    own = re.compile(re.escape(delivery["route_request_id"]) + r"(?:-[0-9a-fA-F]{8})?")
+    loads = [
+        r for r in _records(ctx, "warm-consumer.log", "KVCR load completed ") if own.fullmatch(r.get("request_id", ""))
+    ]
+    for load in loads:
+        _require(load.get("result", "success") == "success", f"vLLM load line reports result={load.get('result')}")
+        _require(
+            load.get("op") == delivery["op"]
+            and set(load.get("block_keys", "").split(":")) == set(delivery["keys"].split(":")),
+            "vLLM load line names another operation or other keys than the Guard delivery",
+        )
+    response = json.loads((ctx.output_dir / "warm-response.json").read_text())
+    body = json.loads(response["body"])
+    choice = _one(body["choices"], "warm completion choice")
+    _require(
+        response["status"] == 200
+        and [v for k, v in response["headers"] if k.lower() == "x-request-id"] == [f"{ctx.run_id}-warm"]
+        and body["id"] == "cmpl-" + delivery["route_request_id"],
+        "warm HTTP response is not the routed warm request",
+    )
+    usage = body["usage"]
+    _require(
+        usage["prompt_tokens"] == prompt and usage["prompt_tokens_details"]["cached_tokens"] == external,
+        f"warm HTTP usage is not {prompt} prompt tokens with {external} cached",
+    )
+    for reason in _FINISH_REASONS:
+        finished = _delta(ctx, "warm", "request_success_total", finished_reason=reason, **who)
+        _require(finished == int(reason == choice["finish_reason"]), "the warm scrape bracket holds another request")
+    _require(
+        _delta(ctx, "warm", "time_to_first_token_seconds_count", **who) == 1,
+        "the warm scrape bracket holds other than one TTFT observation",
+    )
+    return {
+        "warm": warm,
+        "cold": cold,
+        "prompt_tokens_by_source": sources,
+        "local_deliver_delta": local,
+        "remote_deliver_series": remote,
+        "kvcr_load_rows": len(loads),
+        "http_usage": usage,
+    }
 
 
 def _claims(
@@ -1234,7 +1367,7 @@ def _claims(
         + ("listed" if retained else "did not list")
         + " every seeded block under one incarnation at seed, before, cleared and after",
     }
-    logs = ["router-after.log", "warm-consumer.log", "guard-after.log"]
+    logs = ["router-after.log", "warm-consumer.log", "cold-consumer.log", "guard-after.log"]
     delivery: dict = {}
 
     def served() -> dict:
@@ -1251,8 +1384,8 @@ def _claims(
     if guard["status"] == "PROVEN":
         reused = claim(
             "consumer reused",
-            [*prom, "warm-consumer.log"],
-            lambda: _consumer_reused(ctx, delivery, hashes, args.block_size, prompt),
+            [*prom, "warm-response.json"],
+            lambda: _consumer_reused(ctx, delivery, hashes, args.block_size, prompt, worker_id),
         )
     else:
         reused = {"claim": "consumer reused", "status": "MISSING", "evidence": prom, "detail": "requires Guard served"}
