@@ -109,13 +109,25 @@ def legacy_job(base_tr: TestRun) -> KubernetesJob:
     return KubernetesJob(test_run=base_tr, id="ns", name="ns", kind="dynamographdeployment")
 
 
-def created_response(name: str = "my-graph") -> dict:
+def created_response(name: str | None = "my-graph", **metadata: Any) -> dict:
     return {
         "apiVersion": "nvidia.com/v1beta1",
         "kind": "DynamoGraphDeployment",
-        "metadata": {"name": name, "namespace": "test-namespace", "uid": UID, "creationTimestamp": CREATED_AT},
+        "metadata": {
+            "name": name,
+            "namespace": "test-namespace",
+            "uid": UID,
+            "creationTimestamp": CREATED_AT,
+            "labels": {RUN_ID_LABEL: RUN_ID},
+            **metadata,
+        },
         "spec": {"components": []},
     }
+
+
+def answer_create(**request: Any) -> dict:
+    """As the API server does, answer a create with the labels of the request."""
+    return created_response(labels=request["body"]["metadata"]["labels"])
 
 
 def dgd_spec(name: str = "my-graph", api_version: str = "nvidia.com/v1beta1") -> dict:
@@ -243,11 +255,25 @@ class TestCreateOwnedDgd:
         [
             None,
             {"kind": "DynamoGraphDeployment"},
-            {"metadata": {"name": "my-graph"}},
-            {"metadata": {"name": "my-graph", "uid": ""}},
-            {"metadata": {"uid": UID}},
+            created_response(uid=None),
+            created_response(uid=""),
+            created_response(uid="other-uid", name=None),
+            created_response(uid="other-uid", namespace=None),
+            created_response(uid="other-uid", namespace="other-namespace"),
+            created_response(uid="other-uid", labels=None),
+            created_response(uid="other-uid", name="other-graph", labels={RUN_ID_LABEL: "other-run"}),
         ],
-        ids=["none", "no-metadata", "no-uid", "empty-uid", "no-name"],
+        ids=[
+            "none",
+            "no-metadata",
+            "no-uid",
+            "empty-uid",
+            "no-name",
+            "no-namespace",
+            "other-namespace",
+            "no-labels",
+            "another-graph",
+        ],
     )
     def test_malformed_create_response_deletes_only_our_graph_by_uid(
         self, k8s_system: KubernetesSystem, response: dict | None, run_id: str
@@ -260,7 +286,7 @@ class TestCreateOwnedDgd:
             patch.object(api, "create_namespaced_custom_object", return_value=response),
             patch.object(api, "get_namespaced_custom_object", return_value=existing),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
-            pytest.raises(RuntimeError, match="has no name or no UID"),
+            pytest.raises(RuntimeError, match="does not identify this run's graph"),
         ):
             k8s_system.create_owned_dgd(dgd_spec(), on_created=persisted.append)
         ours = run_id == RUN_ID
@@ -305,6 +331,24 @@ class TestCreateOwnedDgd:
         ):
             k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock())
         mock_delete.assert_not_called()
+        assert k8s_system._unknown_create is None  # known: the graph is not ours
+
+    @pytest.mark.parametrize("wrong", [{"name": None}, {"name": "other-graph"}, {"uid": None}, {"labels": None}])
+    def test_unidentified_read_back_is_unknown(self, k8s_system: KubernetesSystem, wrong: dict[str, Any]) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"].update(wrong)
+        on_created = Mock()
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
+            patch.object(api, "get_namespaced_custom_object", return_value=existing),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError, match="lost"),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=on_created)
+        on_created.assert_not_called()
+        mock_delete.assert_not_called()
+        assert "state is unknown" in (k8s_system._unknown_create or "")
 
     def test_lost_create_response_with_absent_dgd_deletes_nothing(self, k8s_system: KubernetesSystem) -> None:
         api = k8s_system.custom_objects_api
@@ -318,13 +362,21 @@ class TestCreateOwnedDgd:
             k8s_system.create_owned_dgd(dgd_spec())
         mock_delete.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "missing",
+        [
+            client.ApiException(status=404),
+            client.ApiException(status=502),
+            urllib3.exceptions.MaxRetryError(cast(Any, None), "/"),
+        ],
+        ids=["404", "502", "network"],
+    )
     def test_lost_create_response_appearing_on_third_get_is_adopted_and_deleted(
-        self, k8s_system: KubernetesSystem
+        self, k8s_system: KubernetesSystem, missing: Exception
     ) -> None:
         api = k8s_system.custom_objects_api
         existing = created_response()
         existing["metadata"]["labels"] = {RUN_ID_LABEL: RUN_ID}
-        missing = client.ApiException(status=404)
         persisted: list[dict] = []
         with (
             patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
@@ -337,6 +389,7 @@ class TestCreateOwnedDgd:
         assert mock_get.call_count == 3
         assert mock_sleep.call_count == 2
         assert persisted == [existing]
+        mock_delete.assert_called_once()
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
     def test_lost_create_response_never_seen_logs_an_error_and_deletes_nothing(
@@ -1248,7 +1301,7 @@ def test_driver_reports_failed_observation_after_create(
     api = k8s_system.custom_objects_api
     error = TimeoutError("DynamoGraphDeployment 'my-graph' was not observable")
     with (
-        patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+        patch.object(api, "create_namespaced_custom_object", side_effect=answer_create),
         patch.object(KubernetesSystem, "_wait_for_dgd_observable", side_effect=error),
         patch.object(api, "delete_namespaced_custom_object") as delete_dgd,
         pytest.raises(TimeoutError) as raised,
@@ -1680,7 +1733,7 @@ class TestPostCreateFailure:
     def test_runner_persists_created_dgd(self, runner: KubernetesRunner, owned_tr: TestRun) -> None:
         api = cast(KubernetesSystem, runner.system).custom_objects_api
         with (
-            patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
+            patch.object(api, "create_namespaced_custom_object", side_effect=answer_create),
             patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(client.ApiException),
@@ -1692,8 +1745,13 @@ class TestPostCreateFailure:
     @pytest.mark.parametrize("earlier", [None, "an earlier command\n"])
     @pytest.mark.parametrize(
         "read_back",
-        [{"side_effect": client.ApiException(status=404)}, {"side_effect": OSError("down")}, {"return_value": {}}],
-        ids=["nothing-found", "read-back-fails", "no-uid"],
+        [
+            {"side_effect": client.ApiException(status=404)},
+            {"side_effect": OSError("down")},
+            {"return_value": {}},
+            {"return_value": created_response(labels=None)},
+        ],
+        ids=["nothing-found", "read-back-fails", "no-uid", "no-run-id"],
     )
     def test_unknown_create_outcome_is_left_in_the_cleanup_file(
         self,
@@ -1724,6 +1782,7 @@ class TestPostCreateFailure:
         assert f"--context test-context get dgd -n test-namespace -l {selector}" in text
         assert "delete" not in text
         assert cleanup.read_text() == (earlier or f"{text}\n")
+        assert "Cannot write" not in caplog.text
 
 
 class TestRunIdSelection:

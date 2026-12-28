@@ -253,7 +253,8 @@ class AIDynamoK8sTestDefinition(TestDefinition):
         if problem:
             raise ValueError(f"success_marker {problem}")
         if self.cmd_args.driver is not None:
-            if self.success_marker in {"driver", "driver-pods", "created-dgd.json", "deployment.yaml", "test-run.toml"}:
+            artifacts = {"driver", "driver-pods", "created-dgd.json", "deployment.yaml", "test-run.toml"}
+            if self.success_marker.casefold() in artifacts | {"cleanup.txt", "dgd-run.json"}:
                 raise ValueError("success_marker conflicts with a CloudAI run artifact")
         elif self.success_marker.casefold() == self.cmd_args.aiperf.report_name.casefold():
             raise ValueError(f"success_marker and aiperf report-name are both '{self.success_marker}'")

@@ -94,8 +94,9 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
         while process.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(limited.timeout(0.5))
-        # A cancel deletes the graph first, which can fail the command: report the cancel, not that failure.
-        ctx.timeout()
+        # An exit seen after the deadline is late, whatever its status. A cancel deletes the graph first, which can
+        # fail the command: report the cancel, not that failure.
+        limited.timeout()
     except BaseException:
         _stop(process, args.stop_grace_seconds)
         raise

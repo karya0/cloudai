@@ -540,6 +540,8 @@ def write_unknown_create(output_path: Path, text: str) -> None:
     try:
         with (output_path / CLEANUP_FILE_NAME).open("x") as f:
             f.write(text + "\n")
+    except FileExistsError:
+        logging.warning(f"{output_path / CLEANUP_FILE_NAME} already exists; not overwritten")
     except Exception:
         logging.exception(f"Cannot write {CLEANUP_FILE_NAME} in {output_path}")
 

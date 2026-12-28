@@ -105,10 +105,11 @@ def api_clients(
     return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
 
 
-def _checked_create_response(created: Any, name: str) -> dict[str, Any]:
+def _checked_create_response(created: Any, name: str, namespace: str, run_id: str) -> dict[str, Any]:
     meta = (created or {}).get("metadata") or {}
-    if not (meta.get("name") and meta.get("uid")):
-        raise RuntimeError(f"The create response for DynamoGraphDeployment '{name}' has no name or no UID")
+    identity = (meta.get("name"), meta.get("namespace"), (meta.get("labels") or {}).get(RUN_ID_LABEL))
+    if identity != (name, namespace, run_id) or not meta.get("uid"):
+        raise RuntimeError(f"The create response for DynamoGraphDeployment '{name}' does not identify this run's graph")
     return created
 
 
@@ -1318,7 +1319,7 @@ class KubernetesSystem(System):
                 body=job_spec,
                 _request_timeout=request_timeout,
             )
-            created = _checked_create_response(created, name)
+            created = _checked_create_response(created, name, self.default_namespace, run_id)
         except lazy.k8s.client.ApiException as e:
             if e.status == 409:
                 raise RuntimeError(
@@ -1391,11 +1392,12 @@ class KubernetesSystem(System):
         if existing is None:
             return unknown(f"it did not appear within {LOST_CREATE_POLL_WINDOW}s")
         meta = existing.get("metadata") or {}
-        if not meta.get("uid"):
-            return unknown("it was read back without a UID")
-        if (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id:
-            logging.error(f"DynamoGraphDeployment '{name}' does not have run id {run_id}: not ours, not touched")
+        owner = (meta.get("labels") or {}).get(RUN_ID_LABEL)
+        if owner and owner != run_id:
+            logging.error(f"DynamoGraphDeployment '{name}' has run id {owner}, not {run_id}: not ours, not touched")
             return
+        if meta.get("name") != name or not meta.get("uid") or not owner:
+            return unknown("it was read back without this name, a UID or a run id")
         if on_created is None:
             return
         try:
@@ -1414,7 +1416,7 @@ class KubernetesSystem(System):
         """
         GET the DGD until it appears or LOST_CREATE_POLL_WINDOW seconds (wall clock) pass.
 
-        A 404 or a request timeout counts as "not seen"; other errors propagate.
+        A 404, a request timeout or a transient API or network error counts as "not seen yet"; other errors propagate.
         """
         deadline = time.monotonic() + LOST_CREATE_POLL_WINDOW
         while True:
@@ -1433,11 +1435,13 @@ class KubernetesSystem(System):
                         _request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
                     ),
                 )
-            except lazy.k8s.client.ApiException as e:
-                if e.status != 404:
-                    raise
             except (TimeoutError, urllib3.exceptions.TimeoutError):
                 logging.debug(f"GET of DynamoGraphDeployment '{name}' timed out; treating as not seen")
+            except Exception as e:
+                missing = isinstance(e, lazy.k8s.client.ApiException) and e.status == 404
+                if not (missing or _is_transient_api_error(e)):
+                    raise
+                logging.debug(f"GET of DynamoGraphDeployment '{name}' failed; treating as not seen", exc_info=True)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None

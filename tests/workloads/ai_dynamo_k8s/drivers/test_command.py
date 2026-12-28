@@ -14,8 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -29,6 +32,7 @@ from pydantic import ValidationError
 
 from cloudai.core import TestScenarioParser
 from cloudai.systems.kubernetes import KubernetesRunner, KubernetesSystem
+from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s.drivers import command
 from cloudai.workloads.ai_dynamo_k8s.drivers.base import DriverContext
 from tests.systems.kubernetes.test_ai_dynamo_k8s import TEMPLATE, UID, approve, created_response
@@ -115,6 +119,19 @@ def test_cancel_stops_the_command_even_if_it_then_exits_0(tmp_path: Path) -> Non
     assert "stopped" in log.read_text()
 
 
+def test_exit_0_seen_after_the_deadline_is_a_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class LatePopen(subprocess.Popen):
+        """The host is too busy to report the exit before the deadline."""
+
+        def wait(self, timeout: float | None = None) -> int:
+            time.sleep(0.8)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", LatePopen)
+    with pytest.raises(TimeoutError):
+        command.run(context(tmp_path, seconds=10.5), shell("sleep 0.1", grace=10))
+
+
 def test_grace_without_time_to_run_starts_nothing(tmp_path: Path) -> None:
     with pytest.raises(TimeoutError, match="leaves no time to run"):
         command.run(context(tmp_path), shell("exit 0", grace=30))
@@ -137,12 +154,31 @@ def test_config_is_rejected(config: dict[str, Any]) -> None:
         command.DriverArgs.model_validate(config)
 
 
-@pytest.mark.parametrize("status", [0, 3])
+@pytest.mark.parametrize("marker", ["CLEANUP.txt", "cleanup.txt", "dgd-run.json"])
+def test_success_marker_cannot_be_a_file_of_the_run(marker: str) -> None:
+    cmd_args = AIDynamoK8sCmdArgs(
+        dgd_template=TEMPLATE, dgd_name="my-graph", driver="command", driver_args={"command": ["true"]}
+    )
+    with pytest.raises(ValidationError, match="conflicts with a CloudAI run artifact"):
+        AIDynamoK8sTestDefinition(
+            name="n", description="d", test_template_name="AIDynamoK8s", cmd_args=cmd_args, success_marker=marker
+        )
+
+
+# The command signals CloudAI itself, so the signal arrives while the driver waits for the command.
+SIGNAL_CLOUDAI = "trap 'echo stopped; exit 0' TERM; kill -TERM $PPID; while :; do sleep 0.05; done"
+
+
+@pytest.mark.parametrize(
+    ("script", "error"),
+    [("exit 0", None), ("exit 3", RuntimeError), (SIGNAL_CLOUDAI, InterruptedError)],
+    ids=["success", "failure", "signal"],
+)
 def test_runner_deletes_the_graph_and_marks_only_success(
-    k8s_system: KubernetesSystem, tmp_path: Path, status: int
+    k8s_system: KubernetesSystem, tmp_path: Path, script: str, error: type[Exception] | None
 ) -> None:
     k8s_system.kube_context = "test-context"
-    k8s_system.monitor_interval = 60 if status else 0  # a failure must not wait for the next monitor pass
+    k8s_system.monitor_interval = 60 if error else 0  # a failure must not wait for the next monitor pass
     k8s_system.output_path.mkdir(exist_ok=True)
     approve(k8s_system.output_path, "scenario")
     scenario_file = tmp_path / "scenario.toml"
@@ -159,7 +195,7 @@ dgd_template = "{TEMPLATE}"
 dgd_name = "my-graph"
 driver = "command"
 [Tests.cmd_args.driver_args]
-command = ["/bin/sh", "-c", "exit {status}"]
+command = ["/bin/sh", "-c", "{script}"]
 '''
     )
     scenario = TestScenarioParser(scenario_file, k8s_system, {}, {}).parse()
@@ -168,6 +204,7 @@ command = ["/bin/sh", "-c", "exit {status}"]
     runner = KubernetesRunner(mode="run", system=k8s_system, test_scenario=scenario, output_path=tmp_path / "run")
     live: dict[str, Any] = {}
     deleted: list[str] = []
+    stopped_before_delete: list[bool] = []
 
     def create(**kwargs: Any) -> dict:
         live.update(created_response(), status={"conditions": [{"type": "Ready", "status": "False"}]})
@@ -181,6 +218,7 @@ command = ["/bin/sh", "-c", "exit {status}"]
 
     def delete(**kwargs: Any) -> None:
         deleted.append(kwargs["body"].preconditions.uid)
+        stopped_before_delete.append("stopped" in (tr.output_path / "driver" / "command.log").read_text())
         live.clear()
 
     def list_pods(**_: Any) -> client.V1PodList:
@@ -189,18 +227,22 @@ command = ["/bin/sh", "-c", "exit {status}"]
 
     api = k8s_system.custom_objects_api
     started = time.monotonic()
-    with (
-        patch.object(api, "create_namespaced_custom_object", side_effect=create),
-        patch.object(api, "get_namespaced_custom_object", side_effect=get),
-        patch.object(api, "delete_namespaced_custom_object", side_effect=delete),
-        patch.object(k8s_system.core_v1, "list_namespaced_pod", side_effect=list_pods),
-    ):
-        if status:
-            with pytest.raises(RuntimeError, match="exit status 3"):
-                runner.run()
-        else:
+    old_handler = signal.signal(signal.SIGTERM, lambda *_: runner.shutdown())  # as the CLI does
+    try:
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=create),
+            patch.object(api, "get_namespaced_custom_object", side_effect=get),
+            patch.object(api, "delete_namespaced_custom_object", side_effect=delete),
+            patch.object(k8s_system.core_v1, "list_namespaced_pod", side_effect=list_pods),
+            pytest.raises(error, match=r"exit status 3|was cancelled") if error else contextlib.nullcontext(),
+        ):
             runner.run()
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
 
     assert time.monotonic() - started < 30
     assert deleted == [UID]
-    assert (tr.output_path / "success-marker.txt").exists() is (status == 0)
+    assert (tr.output_path / "success-marker.txt").exists() is (error is None)
+    # On a signal the graph goes first, then the command.
+    assert stopped_before_delete == [False]
+    assert ("stopped" in (tr.output_path / "driver" / "command.log").read_text()) is (error is InterruptedError)
