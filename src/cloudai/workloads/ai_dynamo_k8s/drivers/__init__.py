@@ -17,7 +17,7 @@
 from importlib import import_module
 from types import ModuleType
 
-DRIVERS = {"dram_guard", "gaas"}
+DRIVERS = {"command", "dram_guard", "gaas"}
 
 
 def get_driver(name: str) -> ModuleType:

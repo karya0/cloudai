@@ -241,6 +241,13 @@ class AIDynamoK8sTestDefinition(TestDefinition):
     success_marker: str = "success-marker.txt"
 
     @model_validator(mode="after")
+    def _driver_args_are_not_swept(self) -> "AIDynamoK8sTestDefinition":
+        if self.cmd_args.driver is not None:
+            # Drivers validate their own arguments, so a list there is a value and not a set of candidates.
+            self.dse_excluded_args = list(dict.fromkeys([*self.dse_excluded_args, "cmd_args.driver_args"]))
+        return self
+
+    @model_validator(mode="after")
     def _output_names_are_distinct(self) -> "AIDynamoK8sTestDefinition":
         problem = output_name_problem(self.success_marker)
         if problem:
