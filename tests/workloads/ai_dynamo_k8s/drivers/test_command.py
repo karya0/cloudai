@@ -119,7 +119,13 @@ def test_cancel_stops_the_command_even_if_it_then_exits_0(tmp_path: Path) -> Non
     assert "stopped" in log.read_text()
 
 
-def test_exit_0_seen_after_the_deadline_is_a_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("script", "error", "message"),
+    [("sleep 0.1", TimeoutError, "time_limit"), ("sleep 0.1; exit 3", RuntimeError, "exit status 3")],
+)
+def test_exit_seen_after_the_deadline_is_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, error: type[Exception], message: str
+) -> None:
     class LatePopen(subprocess.Popen):
         """The host is too busy to report the exit before the deadline."""
 
@@ -128,8 +134,29 @@ def test_exit_0_seen_after_the_deadline_is_a_failure(tmp_path: Path, monkeypatch
             return super().wait(timeout)
 
     monkeypatch.setattr(subprocess, "Popen", LatePopen)
-    with pytest.raises(TimeoutError):
-        command.run(context(tmp_path, seconds=10.5), shell("sleep 0.1", grace=10))
+    with pytest.raises(error, match=message):
+        command.run(context(tmp_path, seconds=10.5), shell(script, grace=10))
+
+
+def test_command_that_survives_kill_does_not_block_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class StuckPopen(subprocess.Popen):
+        """After KILL, the process seems to stay."""
+
+        def wait(self, timeout: float | None = None) -> int:
+            if timeout is None or timeout > 1:
+                assert timeout is not None and timeout <= 10
+                super().wait(timeout)  # leave no zombie behind
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", StuckPopen)
+    log = tmp_path / "command.log"
+    ctx = context(tmp_path, cancelled=lambda: log.exists() and "ready" in log.read_text())
+    with pytest.raises(InterruptedError):
+        command.run(ctx, shell("trap '' TERM; echo ready; while :; do sleep 0.05; done"))
+    assert "still there 10s after KILL" in caplog.text
 
 
 def test_grace_without_time_to_run_starts_nothing(tmp_path: Path) -> None:
@@ -170,13 +197,25 @@ SIGNAL_CLOUDAI = "trap 'echo stopped; exit 0' TERM; kill -TERM $PPID; while :; d
 
 
 @pytest.mark.parametrize(
-    ("script", "error"),
-    [("exit 0", None), ("exit 3", RuntimeError), (SIGNAL_CLOUDAI, InterruptedError)],
-    ids=["success", "failure", "signal"],
+    ("script", "error", "read_errors"),
+    [
+        ("exit 0", None, []),
+        ("exit 0", None, [client.ApiException(status=504)]),
+        ("exit 0", None, [ConnectionResetError("reset")]),
+        ("exit 0", None, [None, client.ApiException(status=504)]),
+        ("exit 3", RuntimeError, []),
+        (SIGNAL_CLOUDAI, InterruptedError, []),
+    ],
+    ids=["success", "504-on-observation", "reset-on-observation", "504-on-identity-read", "failure", "signal"],
 )
 def test_runner_deletes_the_graph_and_marks_only_success(
-    k8s_system: KubernetesSystem, tmp_path: Path, script: str, error: type[Exception] | None
+    k8s_system: KubernetesSystem,
+    tmp_path: Path,
+    script: str,
+    error: type[Exception] | None,
+    read_errors: list[Exception | None],  # of the first reads after the create
 ) -> None:
+    pending_errors = list(read_errors)
     k8s_system.kube_context = "test-context"
     k8s_system.monitor_interval = 60 if error else 0  # a failure must not wait for the next monitor pass
     k8s_system.output_path.mkdir(exist_ok=True)
@@ -214,6 +253,8 @@ command = ["/bin/sh", "-c", "{script}"]
     def get(*_: Any, **__: Any) -> dict:
         if not live:
             raise client.ApiException(status=404)
+        if pending_errors and (read_error := pending_errors.pop(0)):
+            raise read_error
         return dict(live)
 
     def delete(**kwargs: Any) -> None:
@@ -241,6 +282,7 @@ command = ["/bin/sh", "-c", "{script}"]
         signal.signal(signal.SIGTERM, old_handler)
 
     assert time.monotonic() - started < 30
+    assert not pending_errors
     assert deleted == [UID]
     assert (tr.output_path / "success-marker.txt").exists() is (error is None)
     # On a signal the graph goes first, then the command.

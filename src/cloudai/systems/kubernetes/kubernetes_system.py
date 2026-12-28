@@ -77,6 +77,11 @@ def _is_transient_api_error(exc: Exception) -> bool:
     return status is not None and (status == 429 or status >= 500)
 
 
+def _is_transient_while_polling(exc: Exception) -> bool:
+    """Also accept timeouts and raw socket errors, for loops that a time window bounds."""
+    return isinstance(exc, (OSError, urllib3.exceptions.TimeoutError)) or _is_transient_api_error(exc)
+
+
 def _retry_transient(what: str, call: Callable[[], T]) -> T:
     """Run a Kubernetes API call, retrying transient errors with backoff; other errors (e.g. 404) propagate."""
     for delay in CLEANUP_RETRY_DELAYS:
@@ -105,10 +110,18 @@ def api_clients(
     return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
 
 
+def _dgd_identity(answer: Any) -> tuple[Any, Any, Any, Any]:
+    """Return the name, namespace, run id and UID in an API answer, None for each one missing or malformed."""
+    meta = answer.get("metadata") if isinstance(answer, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    labels = meta.get("labels")
+    run_id = labels.get(RUN_ID_LABEL) if isinstance(labels, dict) else None
+    return meta.get("name"), meta.get("namespace"), run_id, meta.get("uid")
+
+
 def _checked_create_response(created: Any, name: str, namespace: str, run_id: str) -> dict[str, Any]:
-    meta = (created or {}).get("metadata") or {}
-    identity = (meta.get("name"), meta.get("namespace"), (meta.get("labels") or {}).get(RUN_ID_LABEL))
-    if identity != (name, namespace, run_id) or not meta.get("uid"):
+    *identity, uid = _dgd_identity(created)
+    if identity != [name, namespace, run_id] or not uid:
         raise RuntimeError(f"The create response for DynamoGraphDeployment '{name}' does not identify this run's graph")
     return created
 
@@ -1181,6 +1194,13 @@ class KubernetesSystem(System):
     ) -> None:
         delete_dgd_by_uid(self.custom_objects_api, self.default_namespace, name, version, uid, request_timeout)
 
+    def delete_dgd_without_job(self, name: str, version: str, uid: str) -> None:
+        """Delete by UID, retrying transient errors: without a job, no later cleanup pass of this run covers it."""
+        _retry_transient(
+            f"Deleting DynamoGraphDeployment '{name}'",
+            lambda: self._delete_dgd_by_uid(name, version, uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT),
+        )
+
     def delete_job(self, job_name: str, job_kind: str) -> None:
         if "mpijob" in job_kind.lower():
             self._delete_mpi_job(job_name)
@@ -1340,9 +1360,7 @@ class KubernetesSystem(System):
         except BaseException:
             if on_created is not None:
                 try:
-                    self._delete_dgd_by_uid(
-                        name, version, created["metadata"]["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT
-                    )
+                    self.delete_dgd_without_job(name, version, created["metadata"]["uid"])
                 except Exception:
                     logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' after a failed create")
             raise
@@ -1355,12 +1373,17 @@ class KubernetesSystem(System):
         if deadline is not None:
             observe_deadline = min(deadline, observe_deadline)
         while (remaining := observe_deadline - time.monotonic()) > 0:
-            if self._is_dynamo_graph_deployment_observable(
-                name,
-                version,
-                request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
-            ):
-                return
+            try:
+                if self._is_dynamo_graph_deployment_observable(
+                    name,
+                    version,
+                    request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
+                ):
+                    return
+            except Exception as e:
+                if not _is_transient_while_polling(e):
+                    raise
+                logging.warning(f"Cannot observe DynamoGraphDeployment '{name}' yet: {type(e).__name__}")
             time.sleep(min(interval, max(0.0, observe_deadline - time.monotonic())))
         raise TimeoutError(f"DynamoGraphDeployment '{name}' was not observable within {timeout} seconds.")
 
@@ -1391,25 +1414,25 @@ class KubernetesSystem(System):
             return unknown(f"reading it back failed with {type(exc).__name__}")
         if existing is None:
             return unknown(f"it did not appear within {LOST_CREATE_POLL_WINDOW}s")
-        meta = existing.get("metadata") or {}
-        owner = (meta.get("labels") or {}).get(RUN_ID_LABEL)
+        *identity, uid = _dgd_identity(existing)
+        owner = identity[2]
         if owner and owner != run_id:
             logging.error(f"DynamoGraphDeployment '{name}' has run id {owner}, not {run_id}: not ours, not touched")
             return
-        if meta.get("name") != name or not meta.get("uid") or not owner:
-            return unknown("it was read back without this name, a UID or a run id")
+        if identity != [name, self.default_namespace, run_id] or not uid:
+            return unknown("it was read back without this name and namespace, a UID or a run id")
         if on_created is None:
             return
         try:
             on_created(existing)
         except Exception:
-            logging.exception(f"on_created failed for DynamoGraphDeployment '{name}' (uid={meta['uid']})")
+            logging.exception(f"on_created failed for DynamoGraphDeployment '{name}' (uid={uid})")
             return
         try:
-            self._delete_dgd_by_uid(name, version, meta["uid"], request_timeout=LOST_CREATE_REQUEST_TIMEOUT)
+            self.delete_dgd_without_job(name, version, uid)
         except Exception:
             logging.exception(
-                f"Failed to delete DynamoGraphDeployment '{name}' (uid={meta['uid']}) after a lost create response"
+                f"Failed to delete DynamoGraphDeployment '{name}' (uid={uid}) after a lost create response"
             )
 
     def _poll_for_dgd(self, name: str, version: str) -> dict | None:
@@ -1435,11 +1458,9 @@ class KubernetesSystem(System):
                         _request_timeout=kubernetes_request_timeout(min(LOST_CREATE_REQUEST_TIMEOUT, remaining)),
                     ),
                 )
-            except (TimeoutError, urllib3.exceptions.TimeoutError):
-                logging.debug(f"GET of DynamoGraphDeployment '{name}' timed out; treating as not seen")
             except Exception as e:
                 missing = isinstance(e, lazy.k8s.client.ApiException) and e.status == 404
-                if not (missing or _is_transient_api_error(e)):
+                if not (missing or _is_transient_while_polling(e)):
                     raise
                 logging.debug(f"GET of DynamoGraphDeployment '{name}' failed; treating as not seen", exc_info=True)
             remaining = deadline - time.monotonic()

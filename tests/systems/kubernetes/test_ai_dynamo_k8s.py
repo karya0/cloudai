@@ -262,6 +262,11 @@ class TestCreateOwnedDgd:
             created_response(uid="other-uid", namespace="other-namespace"),
             created_response(uid="other-uid", labels=None),
             created_response(uid="other-uid", name="other-graph", labels={RUN_ID_LABEL: "other-run"}),
+            created_response(uid="other-uid", name="other-graph"),
+            created_response(uid="other-uid", labels={RUN_ID_LABEL: "other-run"}),
+            "<html>",
+            {"metadata": ["bad"]},
+            created_response(uid="other-uid", labels=["bad"]),
         ],
         ids=[
             "none",
@@ -273,10 +278,15 @@ class TestCreateOwnedDgd:
             "other-namespace",
             "no-labels",
             "another-graph",
+            "other-name-only",
+            "other-run-only",
+            "not-an-object",
+            "metadata-not-an-object",
+            "labels-not-an-object",
         ],
     )
     def test_malformed_create_response_deletes_only_our_graph_by_uid(
-        self, k8s_system: KubernetesSystem, response: dict | None, run_id: str
+        self, k8s_system: KubernetesSystem, response: Any, run_id: str
     ) -> None:
         api = k8s_system.custom_objects_api
         existing = created_response()
@@ -333,11 +343,33 @@ class TestCreateOwnedDgd:
         mock_delete.assert_not_called()
         assert k8s_system._unknown_create is None  # known: the graph is not ours
 
-    @pytest.mark.parametrize("wrong", [{"name": None}, {"name": "other-graph"}, {"uid": None}, {"labels": None}])
-    def test_unidentified_read_back_is_unknown(self, k8s_system: KubernetesSystem, wrong: dict[str, Any]) -> None:
+    @pytest.mark.parametrize(
+        "existing",
+        [
+            created_response(name=None),
+            created_response(name="other-graph"),
+            created_response(namespace=None),
+            created_response(namespace="other-namespace"),
+            created_response(uid=None),
+            created_response(labels=None),
+            created_response(labels=["bad"]),
+            {"metadata": ["bad"]},
+            "<html>",
+        ],
+        ids=[
+            "no-name",
+            "other-name",
+            "no-namespace",
+            "other-namespace",
+            "no-uid",
+            "no-labels",
+            "labels-not-an-object",
+            "metadata-not-an-object",
+            "not-an-object",
+        ],
+    )
+    def test_unidentified_read_back_is_unknown(self, k8s_system: KubernetesSystem, existing: Any) -> None:
         api = k8s_system.custom_objects_api
-        existing = created_response()
-        existing["metadata"].update(wrong)
         on_created = Mock()
         with (
             patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
@@ -368,8 +400,9 @@ class TestCreateOwnedDgd:
             client.ApiException(status=404),
             client.ApiException(status=502),
             urllib3.exceptions.MaxRetryError(cast(Any, None), "/"),
+            ConnectionResetError("reset"),
         ],
-        ids=["404", "502", "network"],
+        ids=["404", "502", "network", "raw-reset"],
     )
     def test_lost_create_response_appearing_on_third_get_is_adopted_and_deleted(
         self, k8s_system: KubernetesSystem, missing: Exception
@@ -465,7 +498,7 @@ class TestCreateOwnedDgd:
         api = k8s_system.custom_objects_api
         with (
             patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")),
-            patch.object(api, "get_namespaced_custom_object", side_effect=OSError("down")),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=403)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(TimeoutError),
         ):
@@ -1693,16 +1726,59 @@ class TestReapOwnedJobs:
 
 
 class TestPostCreateFailure:
-    @pytest.mark.parametrize("exc", [client.ApiException(status=502), KeyboardInterrupt()])
+    @pytest.mark.parametrize(
+        ("delete_error", "attempts"),
+        [(504, 2), (403, 1), (404, 1), (409, 1)],
+    )
+    @pytest.mark.parametrize("path", ["observation", "read-back", "no-record"])
+    def test_only_a_transient_delete_error_is_retried(
+        self,
+        runner: KubernetesRunner,
+        owned_tr: TestRun,
+        monkeypatch: pytest.MonkeyPatch,
+        path: str,
+        delete_error: int,
+        attempts: int,
+    ) -> None:
+        monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.CLEANUP_RETRY_DELAYS", (0, 0, 0))
+        if path == "no-record":
+            monkeypatch.setattr(dgd_runs, "save_record", Mock(side_effect=RuntimeError("no record")))
+        live: dict = {}
+
+        def create(**request: Any) -> dict:
+            live.update(answer_create(**request))
+            if path == "read-back":
+                raise RuntimeError("lost")
+            return live
+
+        def get(**_: Any) -> dict:
+            if path == "observation":
+                raise client.ApiException(status=403)
+            return live
+
+        api = cast(KubernetesSystem, runner.system).custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=create),
+            patch.object(api, "get_namespaced_custom_object", side_effect=get),
+            patch.object(
+                api, "delete_namespaced_custom_object", side_effect=[client.ApiException(status=delete_error), None]
+            ) as mock_delete,
+            pytest.raises((client.ApiException, RuntimeError), match=r"403|lost|no record"),
+        ):
+            runner._submit_test(owned_tr)
+        assert [c.kwargs["body"].preconditions.uid for c in mock_delete.call_args_list] == [UID] * attempts
+
+    @pytest.mark.parametrize("exc", [client.ApiException(status=403), KeyboardInterrupt()])
     def test_poll_error_deletes_by_uid_and_propagates(self, k8s_system: KubernetesSystem, exc: BaseException) -> None:
         api = k8s_system.custom_objects_api
         with (
             patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
-            patch.object(api, "get_namespaced_custom_object", side_effect=exc),
+            patch.object(api, "get_namespaced_custom_object", side_effect=exc) as mock_get,
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(type(exc)),
         ):
             k8s_system.create_owned_dgd(dgd_spec(), on_created=Mock())
+        mock_get.assert_called_once()
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
     def test_on_created_runs_before_poll_and_failure_reaps(self, k8s_system: KubernetesSystem) -> None:
@@ -1710,7 +1786,7 @@ class TestPostCreateFailure:
         seen = []
         with (
             patch.object(api, "create_namespaced_custom_object", return_value=created_response()),
-            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)) as mock_get,
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=403)) as mock_get,
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(client.ApiException),
         ):
@@ -1734,7 +1810,7 @@ class TestPostCreateFailure:
         api = cast(KubernetesSystem, runner.system).custom_objects_api
         with (
             patch.object(api, "create_namespaced_custom_object", side_effect=answer_create),
-            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=502)),
+            patch.object(api, "get_namespaced_custom_object", side_effect=client.ApiException(status=403)),
             patch.object(api, "delete_namespaced_custom_object") as mock_delete,
             pytest.raises(client.ApiException),
         ):
@@ -1747,11 +1823,13 @@ class TestPostCreateFailure:
         "read_back",
         [
             {"side_effect": client.ApiException(status=404)},
-            {"side_effect": OSError("down")},
+            {"side_effect": client.ApiException(status=403)},
+            {"side_effect": client.ApiException(status=504)},
             {"return_value": {}},
             {"return_value": created_response(labels=None)},
+            {"return_value": "<html>"},
         ],
-        ids=["nothing-found", "read-back-fails", "no-uid", "no-run-id"],
+        ids=["nothing-found", "read-back-fails", "transient-to-the-end", "no-uid", "no-run-id", "not-an-object"],
     )
     def test_unknown_create_outcome_is_left_in_the_cleanup_file(
         self,

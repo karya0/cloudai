@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import signal
 import subprocess
@@ -59,7 +60,10 @@ def _stop(process: subprocess.Popen, grace: float) -> None:
                 time.sleep(0.1)
         finally:
             os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
+    try:
+        process.wait(10)
+    except subprocess.TimeoutExpired:  # e.g. stuck in I/O; the graph must still be deleted
+        logging.error(f"Command process {process.pid} is still there 10s after KILL")
 
 
 def run(ctx: DriverContext, args: DriverArgs) -> None:
@@ -94,9 +98,9 @@ def run(ctx: DriverContext, args: DriverArgs) -> None:
         while process.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(limited.timeout(0.5))
-        # An exit seen after the deadline is late, whatever its status. A cancel deletes the graph first, which can
-        # fail the command: report the cancel, not that failure.
-        limited.timeout()
+        # An exit 0 seen after the deadline is late; another status is reported below. A cancel deletes the graph
+        # first, which can fail the command: report the cancel, not that failure.
+        (ctx if process.returncode else limited).timeout()
     except BaseException:
         _stop(process, args.stop_grace_seconds)
         raise

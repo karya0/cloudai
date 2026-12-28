@@ -29,7 +29,7 @@ from cloudai.util import parse_time_limit
 
 from . import dgd_runs
 from .kubernetes_job import RUN_ID_LABEL, KubernetesJob
-from .kubernetes_system import LOST_CREATE_REQUEST_TIMEOUT, DgdCleanupError, KubernetesSystem
+from .kubernetes_system import DgdCleanupError, KubernetesSystem, _retry_transient
 
 CREATED_DGD_FILE_NAME = "created-dgd.json"
 
@@ -249,7 +249,7 @@ class KubernetesRunner(BaseRunner):
                 logging.exception(f"Cannot record DynamoGraphDeployment run {name}; deleting it by UID")
                 try:
                     version = k8s_system._dgd_version(job_spec.get("apiVersion", ""))
-                    k8s_system._delete_dgd_by_uid(name, version, uid, request_timeout=LOST_CREATE_REQUEST_TIMEOUT)
+                    k8s_system.delete_dgd_without_job(name, version, uid)
                 except Exception:
                     logging.exception(f"Failed to delete DynamoGraphDeployment '{name}' (uid={uid}); delete it by hand")
                 raise
@@ -307,7 +307,8 @@ class KubernetesRunner(BaseRunner):
                 kube_context=system.kube_context,
                 cancelled=lambda: self.shutting_down,
             )
-            system.check_owned_dgd_identity(job, ctx.request_timeout())
+            # Each attempt takes its timeout from what is left, so the deadline or a cancel ends the retries.
+            _retry_transient("Identity check", lambda: system.check_owned_dgd_identity(job, ctx.request_timeout()))
             driver.run(ctx, driver.DriverArgs.model_validate(test.cmd_args.driver_args))
             ctx.timeout()
         except BaseException as exc:
