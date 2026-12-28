@@ -237,7 +237,45 @@ class TestCreateOwnedDgd:
 
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
-    @pytest.mark.parametrize("exc", [client.ApiException(status=502), TimeoutError("lost"), OSError("reset")])
+    @pytest.mark.parametrize("run_id", [RUN_ID, "someone-else"])
+    @pytest.mark.parametrize(
+        "response",
+        [
+            None,
+            {"kind": "DynamoGraphDeployment"},
+            {"metadata": {"name": "my-graph"}},
+            {"metadata": {"name": "my-graph", "uid": ""}},
+            {"metadata": {"uid": UID}},
+        ],
+        ids=["none", "no-metadata", "no-uid", "empty-uid", "no-name"],
+    )
+    def test_malformed_create_response_deletes_only_our_graph_by_uid(
+        self, k8s_system: KubernetesSystem, response: dict | None, run_id: str
+    ) -> None:
+        api = k8s_system.custom_objects_api
+        existing = created_response()
+        existing["metadata"]["labels"] = {RUN_ID_LABEL: run_id}
+        persisted: list[dict] = []
+        with (
+            patch.object(api, "create_namespaced_custom_object", return_value=response),
+            patch.object(api, "get_namespaced_custom_object", return_value=existing),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(RuntimeError, match="has no name or no UID"),
+        ):
+            k8s_system.create_owned_dgd(dgd_spec(), on_created=persisted.append)
+        ours = run_id == RUN_ID
+        assert persisted == ([existing] if ours else [])
+        assert [c.kwargs["body"].preconditions.uid for c in mock_delete.call_args_list] == ([UID] if ours else [])
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            client.ApiException(status=502),
+            client.ApiException(status=504),
+            TimeoutError("lost"),
+            OSError("reset"),
+        ],
+    )
     def test_lost_create_response_with_our_run_id_deletes_by_uid(
         self, k8s_system: KubernetesSystem, exc: Exception
     ) -> None:
@@ -301,7 +339,7 @@ class TestCreateOwnedDgd:
         assert persisted == [existing]
         assert mock_delete.call_args.kwargs["body"].preconditions.uid == UID
 
-    def test_lost_create_response_never_seen_warns_and_deletes_nothing(
+    def test_lost_create_response_never_seen_logs_an_error_and_deletes_nothing(
         self, k8s_system: KubernetesSystem, caplog: pytest.LogCaptureFixture
     ) -> None:
         api = k8s_system.custom_objects_api
@@ -315,9 +353,9 @@ class TestCreateOwnedDgd:
             k8s_system.create_owned_dgd(dgd_spec())
         assert mock_get.call_count > 1
         mock_delete.assert_not_called()
-        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
-        assert warnings
-        text = warnings[-1].getMessage()
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert errors
+        text = errors[-1].getMessage()
         assert "my-graph" in text and "test-namespace" in text and RUN_ID in text
         assert f"get dgd -n test-namespace -l {RUN_ID_LABEL}={RUN_ID}" in text
 
@@ -1650,6 +1688,42 @@ class TestPostCreateFailure:
             runner._submit_test(owned_tr)
         assert json.loads((owned_tr.output_path / "created-dgd.json").read_text())["metadata"]["uid"] == UID
         mock_delete.assert_called_once()
+
+    @pytest.mark.parametrize("earlier", [None, "an earlier command\n"])
+    @pytest.mark.parametrize(
+        "read_back",
+        [{"side_effect": client.ApiException(status=404)}, {"side_effect": OSError("down")}, {"return_value": {}}],
+        ids=["nothing-found", "read-back-fails", "no-uid"],
+    )
+    def test_unknown_create_outcome_is_left_in_the_cleanup_file(
+        self,
+        runner: KubernetesRunner,
+        owned_tr: TestRun,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        read_back: dict[str, Any],
+        earlier: str | None,
+    ) -> None:
+        monkeypatch.setattr("cloudai.systems.kubernetes.kubernetes_system.LOST_CREATE_POLL_WINDOW", 0.05)
+        cleanup = runner.get_job_output_path(owned_tr) / dgd_runs.CLEANUP_FILE_NAME
+        if earlier:
+            cleanup.write_text(earlier)
+        api = cast(KubernetesSystem, runner.system).custom_objects_api
+        with (
+            patch.object(api, "create_namespaced_custom_object", side_effect=TimeoutError("lost")) as mock_create,
+            patch.object(api, "get_namespaced_custom_object", **read_back),
+            patch.object(api, "delete_namespaced_custom_object") as mock_delete,
+            pytest.raises(TimeoutError, match="lost"),
+        ):
+            runner._submit_test(owned_tr)
+
+        mock_delete.assert_not_called()
+        selector = f"{RUN_ID_LABEL}={mock_create.call_args.kwargs['body']['metadata']['labels'][RUN_ID_LABEL]}"
+        (text,) = [r.getMessage() for r in caplog.records if "state is unknown" in r.getMessage()]
+        assert "'my-graph' in namespace 'test-namespace'" in text and "never by name" in text
+        assert f"--context test-context get dgd -n test-namespace -l {selector}" in text
+        assert "delete" not in text
+        assert cleanup.read_text() == (earlier or f"{text}\n")
 
 
 class TestRunIdSelection:

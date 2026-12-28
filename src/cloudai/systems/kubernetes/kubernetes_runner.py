@@ -262,6 +262,8 @@ class KubernetesRunner(BaseRunner):
                 return k8s_system.create_owned_dgd(job_spec, on_created=persist)
             return k8s_system.create_owned_dgd(job_spec, on_created=persist, deadline=deadline)
         except BaseException as exc:
+            if k8s_system._unknown_create:
+                dgd_runs.write_unknown_create(tr.output_path, k8s_system._unknown_create)
             if accepted_job is not None:
                 # create_owned_dgd already handles UID-fenced cleanup on this path.
                 self._record_driver_failure(accepted_job, exc)

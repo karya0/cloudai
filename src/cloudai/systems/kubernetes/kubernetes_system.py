@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import stat
 import subprocess
 import time
@@ -102,6 +103,13 @@ def api_clients(
         lazy.k8s.config.load_kube_config(config_file=str(kube_config_path), client_configuration=configuration)
     api = lazy.k8s.client.ApiClient(configuration)
     return lazy.k8s.client.CoreV1Api(api), lazy.k8s.client.BatchV1Api(api), lazy.k8s.client.CustomObjectsApi(api)
+
+
+def _checked_create_response(created: Any, name: str) -> dict[str, Any]:
+    meta = (created or {}).get("metadata") or {}
+    if not (meta.get("name") and meta.get("uid")):
+        raise RuntimeError(f"The create response for DynamoGraphDeployment '{name}' has no name or no UID")
+    return created
 
 
 def delete_dgd_by_uid(
@@ -207,6 +215,7 @@ class KubernetesSystem(System):
     _batch_v1: Optional[k8s.client.BatchV1Api] = None
     _custom_objects_api: Optional[k8s.client.CustomObjectsApi] = None
     _genai_perf_completed: bool = False
+    _unknown_create: str | None = None  # what to check by hand when the last create's outcome is unknown
     _kube_config_file: Optional[Path] = None
 
     def __getstate__(self) -> dict[str, Any]:
@@ -1293,6 +1302,7 @@ class KubernetesSystem(System):
         name = job_spec["metadata"]["name"]
         run_id = job_spec["metadata"]["labels"][RUN_ID_LABEL]
         version = self._dgd_version(job_spec.get("apiVersion", ""))
+        self._unknown_create = None
         request_timeout: int | tuple[float, float] = LOST_CREATE_REQUEST_TIMEOUT
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -1308,6 +1318,7 @@ class KubernetesSystem(System):
                 body=job_spec,
                 _request_timeout=request_timeout,
             )
+            created = _checked_create_response(created, name)
         except lazy.k8s.client.ApiException as e:
             if e.status == 409:
                 raise RuntimeError(
@@ -1319,8 +1330,7 @@ class KubernetesSystem(System):
         except BaseException:
             self._reap_lost_create(name, version, run_id, on_created)
             raise
-        created = cast(dict, created)
-        logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata'].get('uid')}")
+        logging.debug(f"DynamoGraphDeployment '{name}' created with uid={created['metadata']['uid']}")
 
         if on_created is not None:
             on_created(created)
@@ -1361,27 +1371,32 @@ class KubernetesSystem(System):
 
         A timed-out POST may still commit after the first 404, so the GET is polled for a bounded window.
         """
-        unknown = (
-            f"Create of DynamoGraphDeployment '{name}' failed and its state is unknown; it may need manual "
-            f"deletion (name={name}, {RUN_ID_LABEL}={run_id})"
-        )
+
+        def unknown(why: str) -> None:
+            selector = f"{RUN_ID_LABEL}={run_id}"
+            columns = "custom-columns=NAME:.metadata.name,UID:.metadata.uid,LABELS:.metadata.labels"
+            lookup = self.kubectl_cmd("get", "dgd", "-n", self.default_namespace, "-l", selector, "-o", columns)
+            self._unknown_create = (
+                f"Create of DynamoGraphDeployment '{name}' in namespace '{self.default_namespace}' failed and its "
+                f"state is unknown ({why}): a graph may be up and hold GPUs. This read-only command lists the graphs "
+                f"of this run ({selector}):\n{shlex.join(lookup)}\n"
+                "Check the UID and labels of what it lists and decide. Remove a graph only by that UID, never by name."
+            )
+            logging.error(self._unknown_create, exc_info=True)
+
         try:
             existing = self._poll_for_dgd(name, version)
-        except Exception:
-            logging.exception(unknown)
-            return
-
+        except Exception as exc:
+            return unknown(f"reading it back failed with {type(exc).__name__}")
         if existing is None:
-            logging.warning(
-                f"Create of DynamoGraphDeployment '{name}' in namespace '{self.default_namespace}' failed and no "
-                f"such DGD appeared within {LOST_CREATE_POLL_WINDOW}s; a late commit is still possible "
-                f"({RUN_ID_LABEL}={run_id}). Check: kubectl get dgd -n {self.default_namespace} "
-                f"-l {RUN_ID_LABEL}={run_id}"
-            )
+            return unknown(f"it did not appear within {LOST_CREATE_POLL_WINDOW}s")
+        meta = existing.get("metadata") or {}
+        if not meta.get("uid"):
+            return unknown("it was read back without a UID")
+        if (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id:
+            logging.error(f"DynamoGraphDeployment '{name}' does not have run id {run_id}: not ours, not touched")
             return
-
-        meta = existing.get("metadata", {})
-        if on_created is None or (meta.get("labels") or {}).get(RUN_ID_LABEL) != run_id or not meta.get("uid"):
+        if on_created is None:
             return
         try:
             on_created(existing)

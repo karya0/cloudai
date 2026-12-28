@@ -535,6 +535,15 @@ def write_cleanup_command(record: dict[str, Any], index: Path | None = None) -> 
         logging.exception(f"FAILED to write the cleanup command of DGD uid={record.get('uid')}")
 
 
+def write_unknown_create(output_path: Path, text: str) -> None:
+    """Write text to <output dir>/CLEANUP.txt unless the file exists; never raises."""
+    try:
+        with (output_path / CLEANUP_FILE_NAME).open("x") as f:
+            f.write(text + "\n")
+    except Exception:
+        logging.exception(f"Cannot write {CLEANUP_FILE_NAME} in {output_path}")
+
+
 def mark_done(record: dict[str, Any], note: str, index: Path | None = None) -> dict[str, Any]:
     """Append a done event for the record's UID to the index; the output dir's dgd-run.json is not touched."""
     done = {**record, "status": "done", "note": note, "updated": _iso(utcnow())}
