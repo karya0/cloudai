@@ -100,6 +100,8 @@ def api_clients(
 ) -> tuple[k8s.client.CoreV1Api, k8s.client.BatchV1Api, k8s.client.CustomObjectsApi]:
     """Return Kubernetes API clients pinned to one kubeconfig file and, when given, one context."""
     configuration = lazy.k8s.client.Configuration()
+    # As urllib3's default, but never sleep on Retry-After (up to 6 h) inside a call: our deadlines cannot end that.
+    configuration.retries = urllib3.Retry(total=3, respect_retry_after_header=False)  # type: ignore[reportAttributeAccessIssue]
     if kube_context:
         lazy.k8s.config.load_kube_config(
             config_file=str(kube_config_path), context=kube_context, client_configuration=configuration

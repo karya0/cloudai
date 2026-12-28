@@ -20,7 +20,7 @@ import inspect
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
 from typing import Any, cast
@@ -41,6 +41,9 @@ from cloudai.systems.kubernetes.kubernetes_system import (
     DGD_NAME_LABEL,
     DRIVER_CLEANUP_TIMEOUT,
     DgdCleanupError,
+    api_clients,
+    delete_dgd_by_uid,
+    read_dgd,
 )
 from cloudai.workloads.ai_dynamo_k8s import AIDynamoK8sCmdArgs, AIDynamoK8sTestDefinition
 from cloudai.workloads.ai_dynamo_k8s import ai_dynamo_k8s as ai_dynamo_k8s_module
@@ -1148,6 +1151,103 @@ class TestRunner:
             runner.monitor_jobs()
         mock_owned.assert_called_once_with(job)
         assert runner.shutting_down
+
+
+def http_answer(status: int, body: dict | None = None) -> urllib3.HTTPResponse:
+    headers = {"Retry-After": "1800"} if status in (429, 503) else {}
+    return urllib3.HTTPResponse(json.dumps(body or {}).encode(), headers, status)
+
+
+class TestRetryAfter:
+    """The real clients of api_clients on a fake transport, which sits below urllib3's own retries."""
+
+    @pytest.fixture
+    def transport(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
+        for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        with patch.object(urllib3.HTTPSConnectionPool, "_make_request") as send:
+            yield send
+
+    @pytest.fixture
+    def sleeps(self) -> Iterator[list[float]]:
+        """Every delay asked for, by urllib3 or by our own retries; none is slept."""
+        delays: list[float] = []
+        with patch("time.sleep", side_effect=delays.append):
+            yield delays
+
+    @staticmethod
+    def call(system: KubernetesSystem, method: str) -> Any:
+        _, _, api = api_clients(system.kube_config_path, "test-context")
+        if method == "GET":
+            return read_dgd(api, "test-namespace", "my-graph", "v1beta1", CLEANUP_REQUEST_TIMEOUT)
+        return delete_dgd_by_uid(api, "test-namespace", "my-graph", "v1beta1", UID, CLEANUP_REQUEST_TIMEOUT)
+
+    @pytest.mark.parametrize("status", [429, 503])
+    @pytest.mark.parametrize("method", ["GET", "DELETE"])
+    def test_busy_answer_is_raised_at_once(
+        self, k8s_system: KubernetesSystem, transport: Mock, sleeps: list[float], method: str, status: int
+    ) -> None:
+        transport.side_effect = [http_answer(status), http_answer(200)]
+        with pytest.raises(client.ApiException) as raised:
+            self.call(k8s_system, method)
+        assert raised.value.status == status
+        assert transport.call_count == 1
+        assert sleeps == []
+
+    @pytest.mark.parametrize("resets", [1, 3])
+    @pytest.mark.parametrize("method", ["GET", "DELETE"])
+    def test_reset_connection_is_still_resent(
+        self, k8s_system: KubernetesSystem, transport: Mock, sleeps: list[float], method: str, resets: int
+    ) -> None:
+        transport.side_effect = [*[ConnectionResetError()] * resets, http_answer(200, created_response())]
+        self.call(k8s_system, method)
+        assert [c.args[1] for c in transport.call_args_list] == [method] * (resets + 1)
+        assert sleeps == []
+
+    @pytest.mark.parametrize("busy", ["GET", "DELETE"])
+    @pytest.mark.parametrize("path", ["cleanup", "reap"])
+    def test_removal_waits_only_our_own_delays(
+        self,
+        k8s_system: KubernetesSystem,
+        owned_job: KubernetesJob,
+        transport: Mock,
+        sleeps: list[float],
+        path: str,
+        busy: str,
+    ) -> None:
+        k8s_system.kube_context = "test-context"
+        k8s_system.model_post_init(None)
+        requests = [
+            ("GET", http_answer(200, created_response())),
+            ("DELETE", http_answer(200)),
+            ("GET", http_answer(404)),
+            ("GET", http_answer(200, {"items": []})),  # pods
+        ]
+        first = 0 if busy == "GET" else 1
+        requests[first:first] = [(busy, http_answer(503)) for _ in range(3)]
+        transport.side_effect = [answer for _, answer in requests]
+
+        if path == "cleanup":
+            k8s_system.delete_owned_dgd(owned_job)
+            assert owned_job.cleanup_verified
+        else:
+            record = dgd_runs.new_record(
+                created=created_response(),
+                system=k8s_system,
+                api_version=owned_job.api_version,
+                t0=dgd_runs.utcnow(),
+                time_limit_seconds=60,
+                gpu_count=1,
+                output_path=owned_job.test_run.output_path,
+            )
+            dgd_runs.save_record(record)
+            assert dgd_runs.reap_uid(UID, force=True) == []
+            assert dgd_runs.latest_records()[UID]["status"] == "done"
+
+        assert sleeps == [1, 2, 4]
+        assert [c.args[1] for c in transport.call_args_list] == [method for method, _ in requests]
+        deletes = [json.loads(c.kwargs["body"]) for c in transport.call_args_list if c.args[1] == "DELETE"]
+        assert all(body["preconditions"] == {"uid": UID} for body in deletes)
 
 
 class ExampleDriverArgs(BaseModel):
